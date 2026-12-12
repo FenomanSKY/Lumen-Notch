@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Cangkang panel terbuka (mendukung GPU morph tanpa double-shell) + efek hover interaktif pada chevron, palette, & nav + 8 halaman Pro
+// [Diubah oleh Gemini - 2026-12-13] Panel Lirik Sinkron Pro + Halaman Berkas Pro (Rak Multi-File + Copy File/Drag-Out + Riwayat Copy Teks & File + Unduhan Live)
 
 use crate::canvas::{Canvas, TextAlign, TextWeight};
 use crate::icons::{draw_icon, IconKind};
@@ -8,12 +8,12 @@ use crate::widgets::{
     draw_progress_bar, HitMap,
 };
 use notch_core::aya_idle::ColorDetails;
-use notch_core::calendar_id::format_bytes_short;
+use notch_core::calendar_id::{format_bytes_short, ClipboardItem};
 use notch_core::finance::format_idr_compact;
 use notch_core::guard::{now_ms, StrictMode};
 use notch_core::i18n::page_label;
 use notch_core::layout::{solve_expanded_geometry, ExpandedGeometry, RectF};
-use notch_core::navigation::{InlineInputMode, ShellState, UiAction};
+use notch_core::navigation::{InlineInputMode, LyricsLoadStatus, ShellState, UiAction};
 use notch_core::notifications::{app_brand_color_for_context, NotifFilterTab};
 use notch_core::prayer::format_hm;
 use notch_core::screentime::format_duration_short;
@@ -502,14 +502,21 @@ fn render_music_page(
     }
 
     if state.music_show_lyrics {
-        // Mode Lirik Sinkron 3-Baris Inline ala Aya Notch Pro + toggle Idle Lirik & Melayang
+        // Mode Lirik Sinkron 3-Baris Inline ala Aya Notch Pro + badge status, intro, & kontrol offset manual
+        let (status_txt, status_col) = match state.lyrics_status {
+            LyricsLoadStatus::Synced => ("Lirik · Sinkron", p.accent_green),
+            LyricsLoadStatus::Plain => ("Lirik · Teks", p.accent_blue),
+            LyricsLoadStatus::Loading => ("Lirik · Memuat…", p.text_secondary),
+            LyricsLoadStatus::NotFound => ("Lirik · Kosong", p.accent_amber),
+            LyricsLoadStatus::Idle => ("Lirik Otomatis", p.text_primary),
+        };
         c.draw_text_top(
-            "Lirik Sinkron",
-            RectF::new(rx, area.y + 2.0, (rw - 178.0).max(52.0), 18.0),
-            11.2,
+            status_txt,
+            RectF::new(rx, area.y + 2.0, (rw - 180.0).max(52.0), 18.0),
+            11.0,
             TextWeight::Bold,
             TextAlign::Left,
-            p.text_primary,
+            status_col,
         );
         draw_colored_pill(
             c,
@@ -545,17 +552,17 @@ fn render_music_page(
         if let Some(cur) = cur_l {
             if let Some(prev) = prev_l {
                 c.draw_text_top(
-                    &truncate_label(prev, 42),
-                    RectF::new(rx, area.y + 25.0, rw, 15.0),
-                    9.8,
+                    &truncate_label(prev, 44),
+                    RectF::new(rx, area.y + 24.0, rw, 15.0),
+                    9.6,
                     TextWeight::Regular,
                     TextAlign::Left,
                     p.text_muted.with_alpha(0.75),
                 );
             }
             c.draw_text_top(
-                &truncate_label(cur, 44),
-                RectF::new(rx, area.y + 42.0, rw, 22.0),
+                &truncate_label(cur, 46),
+                RectF::new(rx, area.y + 40.0, rw, 22.0),
                 12.4,
                 TextWeight::Bold,
                 TextAlign::Left,
@@ -563,31 +570,97 @@ fn render_music_page(
             );
             if let Some(next) = next_l {
                 c.draw_text_top(
-                    &truncate_label(next, 42),
-                    RectF::new(rx, area.y + 66.0, rw, 15.0),
-                    10.0,
+                    &truncate_label(next, 44),
+                    RectF::new(rx, area.y + 64.0, rw, 15.0),
+                    9.8,
                     TextWeight::Medium,
                     TextAlign::Left,
                     p.text_secondary.with_alpha(0.78),
                 );
             }
-        } else {
+        } else if let Some(upcoming) = next_l {
             c.draw_text_top(
-                "Putar lagu untuk memuat lirik sinkron dari LRCLIB...",
-                RectF::new(rx, area.y + 34.0, rw, 36.0),
-                11.0,
+                "♪ Intro musik…",
+                RectF::new(rx, area.y + 32.0, rw, 20.0),
+                11.6,
+                TextWeight::Bold,
+                TextAlign::Left,
+                p.accent_green,
+            );
+            c.draw_text_top(
+                &format!("Berikutnya: {}", truncate_label(upcoming, 36)),
+                RectF::new(rx, area.y + 54.0, rw, 16.0),
+                9.8,
+                TextWeight::Medium,
+                TextAlign::Left,
+                p.text_secondary.with_alpha(0.84),
+            );
+        } else {
+            let empty_msg = match state.lyrics_status {
+                LyricsLoadStatus::Loading => "Mencari lirik sinkron dari LRCLIB…",
+                LyricsLoadStatus::NotFound => "Lirik belum tersedia di LRCLIB. Tekan ↻ untuk coba ulang.",
+                _ => "Putar lagu di Spotify / Browser untuk memuat lirik otomatis…",
+            };
+            c.draw_text_top(
+                empty_msg,
+                RectF::new(rx, area.y + 36.0, rw, 36.0),
+                10.8,
                 TextWeight::Medium,
                 TextAlign::Left,
                 p.text_secondary,
             );
         }
+        let footer_info = if state.lyrics_offset_ms != 0 {
+            format!(
+                "Sync {:+.1}s · Idle: {}",
+                state.lyrics_offset_ms as f32 / 1000.0,
+                if state.settings.idle_lyrics_enabled { "Aktif" } else { "Mati" }
+            )
+        } else {
+            format!(
+                "Idle: {} · Fokus: {}",
+                if state.settings.idle_lyrics_enabled { "Aktif" } else { "Mati" },
+                state.settings.ambient_sound.label_id()
+            )
+        };
         c.draw_text_top(
-            &format!("Suara Fokus: {} · Lirik Idle: {}", state.settings.ambient_sound.label_id(), if state.settings.idle_lyrics_enabled { "Aktif" } else { "Mati" }),
-            RectF::new(rx, area.bottom() - 16.0, rw, 14.0),
+            &footer_info,
+            RectF::new(rx, area.bottom() - 16.0, (rw - 106.0).max(60.0), 14.0),
             9.0,
             TextWeight::Regular,
             TextAlign::Left,
             p.text_muted,
+        );
+        let btn_y = area.bottom() - 19.0;
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(area.right() - 100.0, btn_y, 34.0, 18.0),
+            "-0.5s",
+            None,
+            p.card_bg,
+            p.text_secondary,
+            UiAction::LyricsOffsetDelta(-500),
+        );
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(area.right() - 62.0, btn_y, 34.0, 18.0),
+            "+0.5s",
+            None,
+            p.card_bg,
+            p.text_secondary,
+            UiAction::LyricsOffsetDelta(500),
+        );
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(area.right() - 24.0, btn_y, 24.0, 18.0),
+            "↻",
+            None,
+            p.card_bg,
+            p.accent_blue,
+            UiAction::LyricsReload,
         );
         return;
     }
@@ -1991,21 +2064,21 @@ fn render_files_page(
     let left = RectF::new(area.x, area.y + 2.0, cw, (area.h - 4.0).max(60.0));
     let right = RectF::new(left.right() + gap, area.y + 2.0, cw, left.h);
 
-    // Kiri: Drop Tray 3-Zona (Rak + ZIP + Konversi Offline + Hapus) — menyala biru saat menerima seretan file dari bar!
+    // === KIRI: Rak File Multi-Item (Seret masuk, Drag-Out keluar, Salin CF_HDROP, +Clip, ZIP, Konversi, Hapus satuan) ===
     draw_card(c, left, 14.0, p, state.drop_tray_armed);
     if state.drop_tray_armed {
         c.stroke_rounded_rect(left, 14.0, 1.4, p.accent_blue);
     }
-    let li = left.inset(9.0);
-    draw_icon(c, IconKind::Folder, RectF::new(li.x, li.y, 15.0, 15.0), p.accent_blue);
+    let li = left.inset(7.5);
+    draw_icon(c, IconKind::Folder, RectF::new(li.x, li.y + 1.0, 13.0, 13.0), p.accent_blue);
     c.draw_text_top(
         &if state.drop_tray_armed {
-            "Lepas Berkas di Sini!".to_string()
+            "Lepas di Sini!".to_string()
         } else {
-            format!("Rak 3-Zona ({})", state.shelf.items.len())
+            format!("Rak ({})", state.shelf.items.len())
         },
-        RectF::new(li.x + 20.0, li.y, (li.w - 64.0).max(54.0), 16.0),
-        11.0,
+        RectF::new(li.x + 16.0, li.y, (li.w - 92.0).max(48.0), 15.0),
+        10.4,
         TextWeight::Bold,
         TextAlign::Left,
         if state.drop_tray_armed { p.accent_blue } else { p.text_primary },
@@ -2013,104 +2086,429 @@ fn render_files_page(
     draw_colored_pill(
         c,
         hits,
-        RectF::new(li.right() - 42.0, li.y - 1.0, 42.0, 17.0),
-        "QR HP",
+        RectF::new(li.right() - 74.0, li.y - 0.5, 34.0, 16.0),
+        "+Clip",
+        None,
+        p.accent_blue.with_alpha(0.22),
+        p.accent_blue,
+        UiAction::ShelfAddFromClipboard,
+    );
+    draw_colored_pill(
+        c,
+        hits,
+        RectF::new(li.right() - 37.0, li.y - 0.5, 37.0, 16.0),
+        "QR",
         None,
         if state.lan_transfer_active { p.accent_green.with_alpha(0.24) } else { p.card_hover_bg },
-        if state.lan_transfer_active { p.accent_green } else { p.accent_blue },
+        if state.lan_transfer_active { p.accent_green } else { p.text_secondary },
         UiAction::ToggleFilesSubTab,
     );
 
-    if let Some(first) = state.shelf.items.first() {
-        c.draw_text_top(
-            &truncate_label(&first.name, 22),
-            RectF::new(li.x, li.y + 22.0, li.w, 15.0),
-            10.5,
-            TextWeight::Medium,
-            TextAlign::Left,
-            p.text_primary,
-        );
-        c.draw_text_top(
-            &format_bytes_short(first.size_bytes),
-            RectF::new(li.x, li.y + 39.0, li.w, 13.0),
-            9.2,
-            TextWeight::Regular,
-            TextAlign::Left,
-            p.text_muted,
-        );
-        let by = li.bottom() - 22.0;
-        let bw = ((li.w - 9.0) / 4.0).max(32.0);
-        draw_colored_pill(c, hits, RectF::new(li.x, by, bw, 22.0), "Buka", None, p.accent_blue, Rgba::from_hex(0xFFFFFF, 1.0), UiAction::ShelfOpen(0));
-        draw_colored_pill(c, hits, RectF::new(li.x + bw + 3.0, by, bw, 22.0), "ZIP", None, p.card_hover_bg, p.accent_green, UiAction::ShelfCompressZip);
-        draw_colored_pill(c, hits, RectF::new(li.x + (bw + 3.0) * 2.0, by, bw, 22.0), "Konv", None, p.card_hover_bg, p.accent_amber, UiAction::ShelfConvertFirst);
-        draw_colored_pill(c, hits, RectF::new(li.x + (bw + 3.0) * 3.0, by, bw, 22.0), "×", None, p.card_hover_bg, p.text_muted, UiAction::ShelfClear);
+    if !state.shelf.items.is_empty() {
+        let per_page = 3usize;
+        let total = state.shelf.items.len();
+        let max_page = total.saturating_sub(1) / per_page;
+        let page = state.shelf_page.min(max_page);
+        let start = page * per_page;
+        for (row_i, item) in state.shelf.items.iter().skip(start).take(per_page).enumerate() {
+            let abs_idx = start + row_i;
+            let ry = li.y + 19.0 + (row_i as f32) * 20.0;
+            let row_rect = RectF::new(li.x, ry, (li.w - 40.0).max(60.0), 18.0);
+            let open_act = UiAction::ShelfOpen(abs_idx);
+            let row_hov = hits.is_hovered(open_act);
+            c.fill_rounded_rect(
+                row_rect,
+                6.0,
+                if row_hov {
+                    p.accent_blue.with_alpha(0.18)
+                } else {
+                    p.shell_bg.with_alpha(0.45)
+                },
+            );
+            let sz_txt = format_bytes_short(item.size_bytes);
+            let sz_w = 34.0;
+            c.draw_text(
+                &truncate_label(&item.name, 16),
+                RectF::new(row_rect.x + 5.0, ry, (row_rect.w - sz_w - 8.0).max(40.0), 18.0),
+                9.2,
+                TextWeight::Medium,
+                TextAlign::Left,
+                p.text_primary,
+            );
+            c.draw_text(
+                &sz_txt,
+                RectF::new(row_rect.right() - sz_w - 3.0, ry, sz_w, 18.0),
+                8.0,
+                TextWeight::Regular,
+                TextAlign::Right,
+                p.text_muted,
+            );
+            hits.push(row_rect, open_act);
+
+            draw_colored_pill(
+                c,
+                hits,
+                RectF::new(li.right() - 38.0, ry + 1.0, 20.0, 16.0),
+                "Cp",
+                None,
+                p.accent_green.with_alpha(0.22),
+                p.accent_green,
+                UiAction::ShelfCopyFile(abs_idx),
+            );
+            draw_colored_pill(
+                c,
+                hits,
+                RectF::new(li.right() - 16.0, ry + 1.0, 16.0, 16.0),
+                "×",
+                None,
+                p.card_hover_bg,
+                p.text_muted,
+                UiAction::ShelfRemove(abs_idx),
+            );
+        }
+
+        let by = li.bottom() - 19.0;
+        let mut bx = li.x;
+        if total > per_page {
+            draw_colored_pill(
+                c,
+                hits,
+                RectF::new(bx, by, 16.0, 19.0),
+                "<",
+                None,
+                p.card_hover_bg,
+                if page > 0 { p.text_primary } else { p.text_muted },
+                UiAction::ShelfPageDelta(-1),
+            );
+            draw_colored_pill(
+                c,
+                hits,
+                RectF::new(bx + 18.0, by, 16.0, 19.0),
+                ">",
+                None,
+                p.card_hover_bg,
+                if page < max_page { p.text_primary } else { p.text_muted },
+                UiAction::ShelfPageDelta(1),
+            );
+            bx += 37.0;
+        }
+        let rem_w = (li.right() - bx).max(112.0);
+        let bw = ((rem_w - 9.0) / 4.0).max(26.0);
+        draw_colored_pill(c, hits, RectF::new(bx, by, bw, 19.0), "Salin", None, p.accent_blue, Rgba::from_hex(0xFFFFFF, 1.0), UiAction::ShelfCopyAll);
+        draw_colored_pill(c, hits, RectF::new(bx + bw + 3.0, by, bw, 19.0), "ZIP", None, p.card_hover_bg, p.accent_green, UiAction::ShelfCompressZip);
+        draw_colored_pill(c, hits, RectF::new(bx + (bw + 3.0) * 2.0, by, bw, 19.0), "Konv", None, p.card_hover_bg, p.accent_amber, UiAction::ShelfConvertFirst);
+        draw_colored_pill(c, hits, RectF::new(bx + (bw + 3.0) * 3.0, by, bw, 19.0), "×", None, p.card_hover_bg, p.text_muted, UiAction::ShelfClear);
     } else {
         c.draw_text_top(
             "Seret berkas ke kapsul",
-            RectF::new(li.x, li.y + 28.0, li.w, 15.0),
-            10.5,
+            RectF::new(li.x, li.y + 24.0, li.w, 15.0),
+            10.0,
             TextWeight::Medium,
             TextAlign::Left,
             p.text_secondary,
         );
         c.draw_text_top(
-            "Rak · Kompres ZIP · Konversi PDF/JPG",
-            RectF::new(li.x, li.bottom() - 15.0, li.w, 14.0),
-            9.2,
+            "Drag-out · Copy · ZIP · PDF/JPG",
+            RectF::new(li.x, li.y + 42.0, li.w, 14.0),
+            8.8,
             TextWeight::Regular,
             TextAlign::Left,
             p.text_muted,
         );
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(li.x, li.bottom() - 20.0, li.w, 20.0),
+            "+ Titip File dari Clipboard",
+            None,
+            p.accent_blue.with_alpha(0.24),
+            p.accent_blue,
+            UiAction::ShelfAddFromClipboard,
+        );
     }
 
-    // Kanan: Unduhan Browser Live (.crdownload / .part)
+    // === KANAN: Riwayat Copy (Teks + File CF_HDROP) <-> Unduhan Live ===
     draw_card(c, right, 14.0, p, false);
-    let ri = right.inset(9.0);
-    draw_icon(c, IconKind::ShowPill, RectF::new(ri.x, ri.y, 15.0, 15.0), p.accent_green);
-    c.draw_text_top(
-        "Unduhan Live",
-        RectF::new(ri.x + 20.0, ri.y, ri.w - 20.0, 16.0),
-        11.0,
-        TextWeight::Bold,
-        TextAlign::Left,
-        p.text_primary,
-    );
-    if let Some(first) = state.downloads.first() {
-        let prefix = if first.active { "Aktif: " } else { "Selesai: " };
+    let ri = right.inset(7.5);
+    let active_dl = state.downloads.iter().filter(|d| d.active).count();
+
+    if state.files_right_tab == 1 {
+        draw_icon(c, IconKind::ShowPill, RectF::new(ri.x, ri.y + 1.0, 13.0, 13.0), p.accent_green);
         c.draw_text_top(
-            &format!("{prefix}{}", truncate_label(&first.name, 18)),
-            RectF::new(ri.x, ri.y + 24.0, ri.w, 15.0),
-            10.2,
-            TextWeight::Medium,
+            &format!("Unduhan ({})", state.downloads.len()),
+            RectF::new(ri.x + 16.0, ri.y, (ri.w - 64.0).max(56.0), 15.0),
+            10.4,
+            TextWeight::Bold,
             TextAlign::Left,
             p.text_primary,
         );
-        c.draw_text_top(
-            &format!("{} · {} item", format_bytes_short(first.size_bytes), state.downloads.len()),
-            RectF::new(ri.x, ri.y + 42.0, ri.w, 14.0),
-            9.5,
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(ri.right() - 44.0, ri.y - 0.5, 44.0, 16.0),
+            "Copy",
+            None,
+            p.accent_blue.with_alpha(0.22),
+            p.accent_blue,
+            UiAction::ToggleFilesRightTab,
+        );
+
+        if state.downloads.is_empty() {
+            c.draw_text_top(
+                "Pantau .crdownload / .part",
+                RectF::new(ri.x, ri.y + 26.0, ri.w, 15.0),
+                10.0,
+                TextWeight::Medium,
+                TextAlign::Left,
+                p.text_secondary,
+            );
+            c.draw_text_top(
+                "100% lokal · tanpa unggah cloud",
+                RectF::new(ri.x, ri.y + 44.0, ri.w, 14.0),
+                8.8,
+                TextWeight::Regular,
+                TextAlign::Left,
+                p.text_muted,
+            );
+        } else {
+            for (row_i, dl) in state.downloads.iter().take(3).enumerate() {
+                let ry = ri.y + 19.0 + (row_i as f32) * 20.0;
+                let row_rect = RectF::new(ri.x, ry, ri.w, 18.0);
+                c.fill_rounded_rect(row_rect, 6.0, p.shell_bg.with_alpha(0.45));
+                let dot_col = if dl.active { p.accent_green } else { p.text_muted };
+                c.fill_circle(ri.x + 6.0, ry + 9.0, 2.5, dot_col);
+                c.draw_text(
+                    &truncate_label(&dl.name, 19),
+                    RectF::new(ri.x + 12.0, ry, (ri.w - 48.0).max(50.0), 18.0),
+                    9.0,
+                    TextWeight::Medium,
+                    TextAlign::Left,
+                    p.text_primary,
+                );
+                c.draw_text(
+                    &format_bytes_short(dl.size_bytes),
+                    RectF::new(ri.right() - 36.0, ry, 34.0, 18.0),
+                    8.0,
+                    TextWeight::Regular,
+                    TextAlign::Right,
+                    p.text_muted,
+                );
+            }
+        }
+        let by = ri.bottom() - 19.0;
+        c.draw_text(
+            "Folder Downloads",
+            RectF::new(ri.x, by, (ri.w - 58.0).max(50.0), 19.0),
+            8.8,
             TextWeight::Regular,
             TextAlign::Left,
-            p.text_secondary,
+            p.text_muted,
+        );
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(ri.right() - 54.0, by, 54.0, 19.0),
+            "Buka",
+            None,
+            p.card_hover_bg,
+            p.text_primary,
+            UiAction::OpenDownloadsFolder,
         );
     } else {
         c.draw_text_top(
-            "Pantau .crdownload / .part",
-            RectF::new(ri.x, ri.y + 28.0, ri.w, 15.0),
-            10.2,
-            TextWeight::Medium,
+            &format!("Copy ({})", state.clipboard.entries.len()),
+            RectF::new(ri.x, ri.y, (ri.w - 64.0).max(56.0), 15.0),
+            10.4,
+            TextWeight::Bold,
             TextAlign::Left,
-            p.text_secondary,
+            p.text_primary,
         );
+        let dl_lbl = if active_dl > 0 {
+            format!("Und·{active_dl}")
+        } else {
+            "Unduh".to_string()
+        };
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(ri.right() - 62.0, ri.y - 0.5, 44.0, 16.0),
+            &dl_lbl,
+            None,
+            if active_dl > 0 { p.accent_green.with_alpha(0.24) } else { p.card_hover_bg },
+            if active_dl > 0 { p.accent_green } else { p.text_secondary },
+            UiAction::ToggleFilesRightTab,
+        );
+        draw_colored_pill(
+            c,
+            hits,
+            RectF::new(ri.right() - 16.0, ri.y - 0.5, 16.0, 16.0),
+            "×",
+            None,
+            p.card_hover_bg,
+            p.text_muted,
+            UiAction::ClipboardClear,
+        );
+
+        if state.clipboard.entries.is_empty() {
+            c.draw_text_top(
+                "Ctrl+C teks atau file",
+                RectF::new(ri.x, ri.y + 24.0, ri.w, 15.0),
+                10.0,
+                TextWeight::Medium,
+                TextAlign::Left,
+                p.text_secondary,
+            );
+            c.draw_text_top(
+                "Sandi password manager diabaikan",
+                RectF::new(ri.x, ri.y + 42.0, ri.w, 14.0),
+                8.6,
+                TextWeight::Regular,
+                TextAlign::Left,
+                p.text_muted,
+            );
+            draw_colored_pill(
+                c,
+                hits,
+                RectF::new(ri.x, ri.bottom() - 20.0, ri.w, 20.0),
+                "Baca Clipboard Saat Ini",
+                None,
+                p.card_hover_bg,
+                p.text_primary,
+                UiAction::ClipboardRefreshNow,
+            );
+        } else {
+            let per_page = 3usize;
+            let total = state.clipboard.entries.len();
+            let max_page = total.saturating_sub(1) / per_page;
+            let page = state.clipboard_page.min(max_page);
+            let start = page * per_page;
+            for (row_i, entry) in state
+                .clipboard
+                .entries
+                .iter()
+                .skip(start)
+                .take(per_page)
+                .enumerate()
+            {
+                let abs_idx = start + row_i;
+                let ry = ri.y + 19.0 + (row_i as f32) * 20.0;
+                let is_file = matches!(entry, ClipboardItem::Files(_));
+                let copy_act = UiAction::ClipboardCopy(abs_idx);
+                let row_w = if is_file {
+                    (ri.w - 54.0).max(56.0)
+                } else {
+                    (ri.w - 20.0).max(70.0)
+                };
+                let row_rect = RectF::new(ri.x, ry, row_w, 18.0);
+                let row_hov = hits.is_hovered(copy_act);
+                c.fill_rounded_rect(
+                    row_rect,
+                    6.0,
+                    if row_hov {
+                        p.accent_blue.with_alpha(0.20)
+                    } else {
+                        p.shell_bg.with_alpha(0.45)
+                    },
+                );
+                let badge = RectF::new(ri.x + 3.0, ry + 3.0, 12.0, 12.0);
+                let badge_col = if is_file { p.accent_green } else { p.accent_blue };
+                c.fill_rounded_rect(badge, 3.5, badge_col.with_alpha(0.24));
+                c.draw_text(
+                    if is_file { "F" } else { "T" },
+                    badge,
+                    7.8,
+                    TextWeight::Bold,
+                    TextAlign::Center,
+                    badge_col,
+                );
+                let summary = entry.display_summary();
+                let max_chars = if is_file { 15 } else { 22 };
+                c.draw_text(
+                    &truncate_label(&summary, max_chars),
+                    RectF::new(ri.x + 18.0, ry, (row_w - 21.0).max(36.0), 18.0),
+                    9.0,
+                    TextWeight::Medium,
+                    TextAlign::Left,
+                    p.text_primary,
+                );
+                hits.push(row_rect, copy_act);
+
+                if is_file {
+                    draw_colored_pill(
+                        c,
+                        hits,
+                        RectF::new(ri.right() - 52.0, ry + 1.0, 34.0, 16.0),
+                        "+Rak",
+                        None,
+                        p.accent_blue.with_alpha(0.22),
+                        p.accent_blue,
+                        UiAction::ClipboardSendToShelf(abs_idx),
+                    );
+                }
+                draw_colored_pill(
+                    c,
+                    hits,
+                    RectF::new(ri.right() - 16.0, ry + 1.0, 16.0, 16.0),
+                    "×",
+                    None,
+                    p.card_hover_bg,
+                    p.text_muted,
+                    UiAction::ClipboardRemove(abs_idx),
+                );
+            }
+
+            let by = ri.bottom() - 19.0;
+            if total > per_page {
+                c.draw_text(
+                    &format!("Klik=Salin · {}/{}", page + 1, max_page + 1),
+                    RectF::new(ri.x, by, (ri.w - 42.0).max(50.0), 19.0),
+                    8.5,
+                    TextWeight::Regular,
+                    TextAlign::Left,
+                    p.text_muted,
+                );
+                draw_colored_pill(
+                    c,
+                    hits,
+                    RectF::new(ri.right() - 38.0, by, 18.0, 19.0),
+                    "<",
+                    None,
+                    p.card_hover_bg,
+                    if page > 0 { p.text_primary } else { p.text_muted },
+                    UiAction::ClipboardPageDelta(-1),
+                );
+                draw_colored_pill(
+                    c,
+                    hits,
+                    RectF::new(ri.right() - 18.0, by, 18.0, 19.0),
+                    ">",
+                    None,
+                    p.card_hover_bg,
+                    if page < max_page { p.text_primary } else { p.text_muted },
+                    UiAction::ClipboardPageDelta(1),
+                );
+            } else {
+                c.draw_text(
+                    "Klik baris = salin ulang",
+                    RectF::new(ri.x, by, (ri.w - 46.0).max(50.0), 19.0),
+                    8.5,
+                    TextWeight::Regular,
+                    TextAlign::Left,
+                    p.text_muted,
+                );
+                draw_colored_pill(
+                    c,
+                    hits,
+                    RectF::new(ri.right() - 44.0, by, 44.0, 19.0),
+                    "Segar",
+                    None,
+                    p.card_hover_bg,
+                    p.text_secondary,
+                    UiAction::ClipboardRefreshNow,
+                );
+            }
+        }
     }
-    c.draw_text_top(
-        "100% lokal · tanpa unggah cloud",
-        RectF::new(ri.x, ri.bottom() - 15.0, ri.w, 14.0),
-        9.2,
-        TextWeight::Regular,
-        TextAlign::Left,
-        p.text_muted,
-    );
 }
 
 /// Halaman Notifikasi & Alat bergaya Aya: 5 pil filter biru (`Notif` | `Utilitas` | `Keuangan` | `AI` | `App`).
@@ -2599,13 +2997,14 @@ fn render_tools_page(
             draw_ios_toggle(c, hits, RectF::new(ri.right() - 30.0, ri.y + 21.0, 30.0, 16.0), state.settings.hide_windows_banners, UiAction::ToggleHideWindowsBanners, p);
 
             if let Some(first_clip) = state.clipboard.entries.first() {
+                let prefix = if first_clip.is_files() { "File: " } else { "Clip: " };
                 c.draw_text_top(
-                    &format!("Clip: {}", truncate_label(&first_clip.replace('\n', " "), 16)),
+                    &format!("{prefix}{}", truncate_label(&first_clip.display_summary(), 15)),
                     RectF::new(ri.x, ri.y + 42.0, ri.w, 13.0),
                     8.8,
                     TextWeight::Regular,
                     TextAlign::Left,
-                    p.text_secondary,
+                    if first_clip.is_files() { p.accent_green } else { p.text_secondary },
                 );
                 let bw = (ri.w - 4.0) * 0.5;
                 draw_colored_pill(c, hits, RectF::new(ri.x, ri.bottom() - 17.0, bw, 17.0), "Salin", None, p.accent_blue, Rgba::from_hex(0xFFFFFF, 1.0), UiAction::ClipboardCopy(0));

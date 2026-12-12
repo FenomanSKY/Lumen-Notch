@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Tambah modul beat_win (WASAPI Loopback bass + wide-band detector identik Glass Island)
+// [Diubah oleh Gemini - 2026-12-13] Tambah dukungan Copy File (CF_HDROP), baca clipboard ke Rak File, & hasil kompres/konversi otomatis masuk Rak File
 
 pub mod audio_synth;
 pub mod audio_win;
@@ -20,6 +20,7 @@ pub mod system_win;
 pub mod tokens_win;
 pub mod voice_memo_win;
 
+pub use crate::clipboard_win::ClipboardContent;
 use notch_core::dock::{
     BgraBitmap, BrowserProfileBadge, DisplayProjectionMode, DockAppItem, DownloadStackEntry,
     RecycleBinStats, WallpaperKind,
@@ -52,6 +53,9 @@ pub enum SensorCommand {
     SetBrightness(u8),
     SetDisplayProjection(DisplayProjectionMode),
     CopyClipboard(String),
+    CopyClipboardFiles(Vec<PathBuf>),
+    ReadClipboardToShelf,
+    RefreshClipboardNow,
     UpdateGuardConfig {
         doc: Box<GuardDoc>,
         screen_time_enabled: bool,
@@ -73,8 +77,11 @@ pub enum SensorCommand {
         lon: f64,
     },
     FetchLyrics {
+        song_key: String,
         title: String,
         artist: String,
+        duration_ms: u64,
+        force_retry: bool,
     },
     SaveAiKeyFromClipboard,
     SaveAiKeyDirect(String),
@@ -109,6 +116,14 @@ pub enum SensorCommand {
     EmptyRecycleBin,
     RefreshNow,
     Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub struct LyricsFetchResult {
+    pub song_key: String,
+    pub lines: Vec<LyricLine>,
+    pub synced: bool,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,7 +164,8 @@ pub struct SensorSnapshot {
     pub ai_est_cost_usd: f64,
     pub codex_limit_pct: Option<u8>,
     pub downloads: Vec<DownloadStatusItem>,
-    pub new_clipboard_text: Option<String>,
+    pub new_clipboard_items: Vec<ClipboardContent>,
+    pub shelf_add_files: Vec<PathBuf>,
     // --- Focus Guard + Screen Time ---
     pub guard_alert: Option<GuardAlert>,
     pub guard_hosts_applied: bool,
@@ -158,7 +174,7 @@ pub struct SensorSnapshot {
     pub screen_time: Option<ScreenTimeDay>,
     // --- Fitur Lanjutan & Suite Pro ---
     pub weather_update: Option<(i16, String)>,
-    pub lyrics_update: Option<Vec<LyricLine>>,
+    pub lyrics_update: Option<LyricsFetchResult>,
     pub rates_update: Option<BTreeMap<String, f64>>,
     pub ocr_result: Option<String>,
     pub picked_color_hex: Option<String>,

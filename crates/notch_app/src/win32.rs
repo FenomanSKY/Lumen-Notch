@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Smart Adaptive Idle Rendering (~0% CPU/GPU saat diam) + Present1 Dirty-Rect + Lazy Sensor Flags + Hover FX IDC_HAND + Bloom Beat 30fps
+// [Diubah oleh Gemini - 2026-12-13] Lirik Otomatis Real-Time + Titip File Pro (OLE Drag-Out, Copy File CF_HDROP, Drop Teks, +Clip, & Clipboard Anti-Miss)
 
 use crate::hotkeys::{HotkeyGuard, HK_HIDE_TO_LINE, HK_PALETTE, HK_SETTINGS};
 use crate::pro_windows::{register_pro_classes, ProWindows};
@@ -6,14 +6,15 @@ use crate::tray::{
     TrayIcon, TRAY_CMD_HIDE_LINE, TRAY_CMD_QUIT, TRAY_CMD_SETTINGS, TRAY_CMD_TOGGLE, WM_APP_TRAY,
 };
 use chrono::Local;
-use notch_core::calendar_id::{default_ics_path, parse_ics_events, FileShelf};
+use notch_core::calendar_id::{default_ics_path, parse_ics_events, ClipboardItem, FileShelf};
 use notch_core::companion::CompanionChime;
 use notch_core::dock::DesktopWidgetKind;
 use notch_core::finance::FinanceLedger;
 use notch_core::guard::{now_ms, GuardDoc};
 use notch_core::layout::{solve_idle_geometry, RectF};
 use notch_core::navigation::{
-    parse_quick_finance_input, InlineInputMode, SettingsInlineFocus, ShellState, UiAction,
+    parse_quick_finance_input, InlineInputMode, LyricsLoadStatus, SettingsInlineFocus, ShellState,
+    UiAction,
 };
 use notch_core::notes::NotesVault;
 use notch_core::prayer::{DEFAULT_LAT_DEG, DEFAULT_LON_DEG};
@@ -30,6 +31,7 @@ use notch_render::scenes::{render_notch_frame, NotchHitArea};
 use notch_render::surface::LiveSurface;
 use notch_render::vsync::{VsyncPacer, WM_APP_VSYNC_TICK};
 use notch_render::widgets::HitMap;
+use notch_sensors::clipboard_win::{read_clipboard_text_now, ClipboardContent};
 use notch_sensors::desktop_pro_win::{
     activate_dock_item, close_hwnd, is_start_with_windows_enabled, launch_path, lock_workstation,
     minimize_hwnd, open_camera_mirror, open_downloads_folder, open_ms_settings, open_recycle_bin,
@@ -38,12 +40,18 @@ use notch_sensors::desktop_pro_win::{
 use notch_sensors::guard_win::query_user_input_idle;
 use notch_sensors::hub::SensorHub;
 use notch_sensors::snip_ocr_win::capture_primary_screen_bgra;
-use notch_sensors::{MediaCommand, SensorCommand, SensorSnapshot, WM_APP_SENSOR_UPDATE};
+use notch_sensors::{
+    LyricsFetchResult, MediaCommand, SensorCommand, SensorSnapshot, WM_APP_SENSOR_UPDATE,
+};
 use std::cell::RefCell;
-use std::path::PathBuf;
-use std::time::Instant;
-use windows::core::{implement, w, PCWSTR, Ref, Result};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::core::{implement, w, BOOL, HRESULT, PCWSTR, Ref, Result};
+use windows::Win32::Foundation::{
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HGLOBAL, HMODULE, HWND,
+    LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -57,11 +65,13 @@ use windows::Win32::System::Com::{
     IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
-    ReleaseStgMedium, RevokeDragDrop, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
+    DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize,
+    OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, DROPEFFECT,
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_NONE,
 };
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
@@ -76,19 +86,23 @@ use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, DragAcceptFiles, DragFinish, DragQueryFileW, ILCreateFromPathW, ILFree,
+    SHCreateShellItemArrayFromIDLists, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_POPUP, WS_SYSMENU,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -112,7 +126,12 @@ const LIVING_IDLE_TICK_MS: u32 = 55;
 const LIVING_IDLE_DORMANT_MS: u32 = 160;
 const BLOOM_BEAT_TICK_MS: u32 = 33;
 const BLOOM_SILENT_POLL_MS: u32 = 150;
+const LYRICS_CLOCK_TICK_MS: u32 = 140;
+const CF_UNICODETEXT_FORMAT: u16 = 13;
 const CF_HDROP_FORMAT: u16 = 15;
+const WM_COPYDATA_MSG: u32 = 0x004A;
+const WM_COPYGLOBALDATA_MSG: u32 = 0x0049;
+const SHELF_DRAG_THRESHOLD_DIP: f32 = 6.0;
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 const RI_MOUSE_WHEEL_FLAG: u16 = 0x0400;
@@ -212,6 +231,13 @@ fn compute_settings_window_rect(work_area_dip: RectF, dpi: f32) -> SettingsWindo
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShelfDragCandidate {
+    idx: usize,
+    start_x: f32,
+    start_y: f32,
+}
+
 struct AppRuntime {
     hinstance: HMODULE,
     dev: GraphicsDevice,
@@ -236,6 +262,8 @@ struct AppRuntime {
     sensors: SensorHub,
     pro_wins: ProWindows,
     last_lyrics_req: String,
+    lyrics_retry_after: Option<Instant>,
+    lyrics_retry_count: u8,
     settings_hwnd: Option<HWND>,
     settings_surface: Option<LiveSurface>,
     settings_hits: HitMap,
@@ -243,6 +271,8 @@ struct AppRuntime {
     palette_surface: Option<LiveSurface>,
     palette_hits: HitMap,
     tracking_mouse: bool,
+    pending_shelf_drag: Option<ShelfDragCandidate>,
+    dragging_shelf_out: bool,
     hover_expand_armed: bool,
     hover_close_armed: bool,
     outside_click_armed: bool,
@@ -291,6 +321,85 @@ fn should_arm_ole_drop_tray(expanded: bool, can_expand_menu: bool, has_file_hdro
     !expanded && can_expand_menu && has_file_hdrop
 }
 
+fn should_start_shelf_drag_out(start_x: f32, start_y: f32, cur_x: f32, cur_y: f32) -> bool {
+    (cur_x - start_x).hypot(cur_y - start_y) >= SHELF_DRAG_THRESHOLD_DIP
+}
+
+#[implement(IDropSource)]
+struct NotchDropSource;
+
+impl IDropSource_Impl for NotchDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: BOOL,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+    ) -> HRESULT {
+        if fescapepressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Membentuk `IDataObject` Shell Windows asli dari 1 atau banyak berkas lokal agar bisa di-Drag-Out ke Explorer, WhatsApp, Discord, Browser, dll.
+fn create_shell_file_data_object(paths: &[PathBuf]) -> std::result::Result<IDataObject, String> {
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if existing.is_empty() {
+        return Err("Berkas tidak ditemukan di disk".to_string());
+    }
+
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(existing.len());
+    for p in &existing {
+        let mut wide: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+        if pidl.is_null() {
+            for prev in pidls {
+                unsafe { ILFree(Some(prev.cast_const())) };
+            }
+            return Err(format!("Gagal membaca path Shell: {}", p.display()));
+        }
+        pidls.push(pidl);
+    }
+
+    let const_pidls: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.cast_const()).collect();
+    let res = unsafe {
+        SHCreateShellItemArrayFromIDLists(&const_pidls)
+            .and_then(|arr| arr.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+    };
+    for pidl in pidls {
+        unsafe { ILFree(Some(pidl.cast_const())) };
+    }
+    res.map_err(|e| format!("Gagal membuat objek drag berkas: {e}"))
+}
+
+/// Memulai operasi OLE Drag-Out native (wajib dipanggil di luar borrow `APP` karena `DoDragDrop` menjalankan nested message loop).
+fn start_ole_file_drag_out(paths: &[PathBuf]) -> std::result::Result<DROPEFFECT, String> {
+    let data_obj = create_shell_file_data_object(paths)?;
+    let drop_source: IDropSource = NotchDropSource.into();
+    let mut effect = DROPEFFECT_NONE;
+    let hr = unsafe {
+        DoDragDrop(
+            &data_obj,
+            &drop_source,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        )
+    };
+    if hr == DRAGDROP_S_DROP {
+        Ok(effect)
+    } else {
+        Ok(DROPEFFECT_NONE)
+    }
+}
+
 /// Membaca delta scroll roda mouse dari `WM_INPUT` (Mouse-only, 0 keyboard hook, 0 heap alloc).
 fn read_raw_mouse_wheel_delta(hraw: HRAWINPUT) -> Option<i16> {
     let mut raw = RAWINPUT::default();
@@ -325,6 +434,59 @@ fn data_object_has_hdrop(data_obj: &IDataObject) -> bool {
         tymed: TYMED_HGLOBAL.0 as u32,
     };
     unsafe { data_obj.QueryGetData(&fmt).is_ok() }
+}
+
+fn data_object_has_text(data_obj: &IDataObject) -> bool {
+    let fmt = FORMATETC {
+        cfFormat: CF_UNICODETEXT_FORMAT,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe { data_obj.QueryGetData(&fmt).is_ok() }
+}
+
+fn extract_text_from_data_object(data_obj: &IDataObject) -> Option<String> {
+    let fmt = FORMATETC {
+        cfFormat: CF_UNICODETEXT_FORMAT,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    let Ok(mut medium) = (unsafe { data_obj.GetData(&fmt) }) else {
+        return None;
+    };
+    let text = if medium.tymed == (TYMED_HGLOBAL.0 as u32) {
+        let hglobal = unsafe { medium.u.hGlobal };
+        if !hglobal.is_invalid() {
+            unsafe {
+                let ptr = GlobalLock(HGLOBAL(hglobal.0)) as *const u16;
+                if ptr.is_null() {
+                    None
+                } else {
+                    let mut len = 0usize;
+                    while len < 8_192 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let s = String::from_utf16_lossy(slice);
+                    let _ = GlobalUnlock(HGLOBAL(hglobal.0));
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        ReleaseStgMedium(&mut medium);
+    }
+    text
 }
 
 fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
@@ -385,16 +547,28 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> Result<()> {
         let has_files = pdataobj.as_ref().is_some_and(data_object_has_hdrop);
+        let has_text = !has_files && pdataobj.as_ref().is_some_and(data_object_has_text);
         let accepted = with_app(|app| {
-            if !has_files {
+            if app.dragging_shelf_out {
                 return false;
             }
             if app.state.expanded {
-                app.state.drop_tray_armed = true;
-                app.state.active_page = NotchPage::Files;
-                app.state.files_sub_tab = 0;
-                app.render_main();
-                return true;
+                if has_files {
+                    app.state.drop_tray_armed = true;
+                    app.state.active_page = NotchPage::Files;
+                    app.state.files_sub_tab = 0;
+                    app.render_main();
+                    return true;
+                }
+                if has_text {
+                    app.state.drop_tray_armed = true;
+                    app.state.active_page = NotchPage::Files;
+                    app.state.files_sub_tab = 0;
+                    app.state.files_right_tab = 0;
+                    app.render_main();
+                    return true;
+                }
+                return false;
             }
             if should_arm_ole_drop_tray(
                 app.state.expanded,
@@ -468,17 +642,23 @@ impl IDropTarget_Impl for NotchDropTarget_Impl {
             .as_ref()
             .map(extract_paths_from_data_object)
             .unwrap_or_default();
-        let accepted = !paths.is_empty();
-        if accepted {
+        let accepted = if !paths.is_empty() {
             with_app(|app| {
                 app.handle_dropped_files(&paths);
             });
+            true
+        } else if let Some(txt) = pdataobj.as_ref().and_then(extract_text_from_data_object) {
+            with_app(|app| {
+                app.handle_dropped_text(txt);
+            });
+            true
         } else {
             with_app(|app| {
                 app.state.drop_tray_armed = false;
                 app.render_main();
             });
-        }
+            false
+        };
         if !pdweffect.is_null() {
             unsafe {
                 *pdweffect = if accepted {
@@ -576,6 +756,10 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
             (&policy as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
+        // Izinkan pesan drag-drop lintas level integritas UIPI
+        let _ = ChangeWindowMessageFilterEx(main_hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(main_hwnd, WM_COPYDATA_MSG, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(main_hwnd, WM_COPYGLOBALDATA_MSG, MSGFLT_ALLOW, None);
         let drop_target: IDropTarget = NotchDropTarget.into();
         if RegisterDragDrop(main_hwnd, &drop_target).is_ok() {
             true
@@ -616,6 +800,8 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
         sensors,
         pro_wins: ProWindows::default(),
         last_lyrics_req: String::new(),
+        lyrics_retry_after: None,
+        lyrics_retry_count: 0,
         settings_hwnd: None,
         settings_surface: None,
         settings_hits: HitMap::default(),
@@ -623,6 +809,8 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
         palette_surface: None,
         palette_hits: HitMap::default(),
         tracking_mouse: false,
+        pending_shelf_drag: None,
+        dragging_shelf_out: false,
         hover_expand_armed: false,
         hover_close_armed: false,
         outside_click_armed: false,
@@ -727,17 +915,38 @@ impl AppRuntime {
         if dropped.is_empty() {
             return;
         }
-        for p in dropped {
-            self.state.shelf.push_path(p);
-        }
+        let added = self.state.shelf.push_paths(dropped);
         let _ = self.state.shelf.save_atomic(&self.shelf_path);
+        self.state.shelf_page = 0;
         self.state.drop_tray_armed = false;
         self.state.active_page = NotchPage::Files;
         self.state.files_sub_tab = 0;
         self.state.status_toast = Some(format!(
-            "{} berkas ditambahkan ke Rak File",
-            dropped.len()
+            "{added} berkas dititipkan ke Rak File"
         ));
+        self.state.on_files_dropped_feedback();
+        self.state.set_expanded(true);
+        self.sensors.set_expanded(true);
+        self.sync_expanded_watchers();
+        self.sync_window_position();
+        self.wake_animation();
+        self.render_main();
+    }
+
+    fn handle_dropped_text(&mut self, text: String) {
+        self.state.drop_tray_armed = false;
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            self.render_main();
+            return;
+        }
+        self.state.clipboard.push_text(trimmed.clone());
+        self.state.clipboard_page = 0;
+        self.sensors.send(SensorCommand::CopyClipboard(trimmed));
+        self.state.active_page = NotchPage::Files;
+        self.state.files_sub_tab = 0;
+        self.state.files_right_tab = 0;
+        self.state.status_toast = Some("Teks disimpan ke Riwayat Copy & Clipboard".to_string());
         self.state.on_files_dropped_feedback();
         self.state.set_expanded(true);
         self.sensors.set_expanded(true);
@@ -851,32 +1060,46 @@ impl AppRuntime {
         }
     }
 
-    /// Mengatur pulse adaptif super hemat saat idle:
-    /// - `33 ms` (~30 fps) HANYA saat Garis Cahaya Bloom sedang menerima beat/audio aktif; `150 ms` (0 GPU draw!) saat hening.
-    /// - `55 ms` (~18 fps) HANYA saat mata companion bergerak mengejar kursor / berkedip / mengantuk `z`; `160 ms` (0 GPU draw!) saat diam.
-    /// - `0% CPU` saat panel terbuka, animasi 60fps aktif, `reduced_motion`, atau keduanya mati.
+    /// Mengatur pulse adaptif super hemat saat idle / pemutaran musik:
+    /// - `33 ms` (~30 fps) HANYA saat Garis Cahaya Bloom menerima beat/audio aktif; `150 ms` (0 GPU draw) saat hening.
+    /// - `140 ms` (~7 Hz, 0 GPU draw kecuali persis saat baris lirik/detik berganti!) untuk jam lirik real-time di kapsul Idle, panel Musik, & Floating Lyrics.
+    /// - `55 ms` (~18 fps) HANYA saat mata companion bergerak mengejar kursor / berkedip / mengantuk `z`; `160 ms` (0 GPU draw) saat diam.
+    /// - `0% CPU` saat animasi 60fps aktif atau semua tampilan tidak perlu pembaruan berkala.
     fn sync_living_idle_timer(&mut self) {
         let bloom_vis = !self.state.expanded
             && self.state.drag.can_expand_menu()
             && self.state.is_bloom_visual_active();
         self.sensors.set_bloom_mode(bloom_vis);
 
-        let desired_ms = if self.state.expanded
-            || self.anim_timer_active
-            || self.state.settings.reduced_motion
-            || !self.state.drag.can_expand_menu()
-        {
+        let lyrics_clock_needed = self.state.music_playing
+            && ((self.state.settings.idle_lyrics_enabled
+                && !self.state.expanded
+                && !self.state.idle_bloom_active
+                && self.state.drag.can_expand_menu())
+                || self.state.floating_lyrics_open
+                || (self.state.expanded && self.state.active_page == NotchPage::Music));
+
+        let desired_ms = if self.anim_timer_active {
             0
-        } else if bloom_vis {
+        } else if bloom_vis && !self.state.settings.reduced_motion {
             let bloom_active = self.state.music_playing
                 || self.state.bloom_beat_alpha > 0.004
                 || self.state.bloom_beat_level > 0.004;
             if bloom_active {
                 BLOOM_BEAT_TICK_MS
+            } else if lyrics_clock_needed {
+                LYRICS_CLOCK_TICK_MS
             } else {
                 BLOOM_SILENT_POLL_MS
             }
-        } else if self.state.settings.show_idle_blink && !self.state.music_playing {
+        } else if lyrics_clock_needed {
+            LYRICS_CLOCK_TICK_MS
+        } else if !self.state.expanded
+            && self.state.drag.can_expand_menu()
+            && !self.state.settings.reduced_motion
+            && self.state.settings.show_idle_blink
+            && !self.state.music_playing
+        {
             let motion_now = self.state.companion.needs_active_idle_render()
                 || self.state.center_eyes.active
                 || self.state.intro_hello.active
@@ -1098,6 +1321,73 @@ impl AppRuntime {
         }
     }
 
+    fn apply_lyrics_result(&mut self, res: LyricsFetchResult) -> bool {
+        if res.song_key != self.state.current_song_key() {
+            return false;
+        }
+        self.state.lyrics_lines = res.lines;
+        if !self.state.lyrics_lines.is_empty() {
+            self.state.lyrics_status = if res.synced {
+                LyricsLoadStatus::Synced
+            } else {
+                LyricsLoadStatus::Plain
+            };
+            self.lyrics_retry_after = None;
+            self.lyrics_retry_count = 0;
+            if let Some(line) = self.state.current_lyric_line().map(str::to_string) {
+                self.state.lyric_slide.sync_line(&line);
+                if !self.state.expanded
+                    && self.state.settings.idle_lyrics_enabled
+                    && !self.state.settings.reduced_motion
+                    && !self.state.idle_bloom_active
+                {
+                    self.wake_animation();
+                }
+            }
+        } else {
+            self.state.lyrics_status = LyricsLoadStatus::NotFound;
+            if res.failed && self.lyrics_retry_count < 2 {
+                self.lyrics_retry_after = Some(Instant::now() + Duration::from_secs(6));
+                self.lyrics_retry_count = self.lyrics_retry_count.saturating_add(1);
+            } else {
+                self.lyrics_retry_after = None;
+            }
+        }
+        true
+    }
+
+    fn maybe_request_lyrics(&mut self, force_retry: bool) {
+        let want_lyrics = self.state.settings.lyrics_enabled
+            || self.state.settings.idle_lyrics_enabled
+            || self.state.music_show_lyrics
+            || self.state.floating_lyrics_open;
+        if !want_lyrics || !self.state.has_active_media() {
+            return;
+        }
+        let key = self.state.current_song_key();
+        if key == "|" {
+            return;
+        }
+        if force_retry || key != self.last_lyrics_req {
+            self.last_lyrics_req = key.clone();
+            self.lyrics_retry_after = None;
+            if force_retry {
+                self.lyrics_retry_count = 0;
+            }
+            self.state.lyrics_song_key = key.clone();
+            if self.state.lyrics_lines.is_empty() || force_retry {
+                self.state.lyrics_status = LyricsLoadStatus::Loading;
+            }
+            self.sensors.send(SensorCommand::FetchLyrics {
+                song_key: key,
+                title: self.state.music_title.clone(),
+                artist: self.state.music_artist.clone(),
+                duration_ms: self.state.music_duration_ms,
+                force_retry,
+            });
+        }
+    }
+
     fn apply_sensor_snapshot(&mut self, snap: SensorSnapshot) -> bool {
         let mut changed = false;
         if self.state.battery_pct != snap.battery_pct
@@ -1144,13 +1434,19 @@ impl AppRuntime {
         } else {
             0.0
         };
-        let song_started_or_changed = new_playing
-            && (!self.state.music_playing
-                || self.state.music_title != new_title
-                || self.state.music_artist != new_artist);
+        let track_changed = snap.media.active
+            && (self.state.music_title != new_title || self.state.music_artist != new_artist);
+        let media_cleared = !snap.media.active
+            && (!self.state.lyrics_lines.is_empty()
+                || self.state.lyrics_status != LyricsLoadStatus::Idle);
+        let song_started_or_changed = new_playing && (!self.state.music_playing || track_changed);
+        let pos_drifted = snap.media.position_ms.abs_diff(self.state.music_position_ms) > 900;
+        let duration_changed = self.state.music_duration_ms != snap.media.duration_ms;
         if self.state.music_playing != new_playing
-            || self.state.music_title != new_title
-            || self.state.music_artist != new_artist
+            || track_changed
+            || media_cleared
+            || pos_drifted
+            || duration_changed
             || (self.state.music_progress - new_progress).abs() > 0.01
             || (self.state.beat_level - snap.beat_level).abs() > 0.05
             || self.state.media_art != snap.media.artwork
@@ -1159,11 +1455,43 @@ impl AppRuntime {
             self.state.music_title = new_title;
             self.state.music_artist = new_artist;
             self.state.music_source = snap.media.source_name;
-            self.state.music_position_ms = snap.media.position_ms;
             self.state.music_duration_ms = snap.media.duration_ms;
-            self.state.music_progress = new_progress;
+            if track_changed
+                || !new_playing
+                || pos_drifted
+                || self.state.music_position_ms == 0
+                || !snap.media.active
+            {
+                self.state.music_position_ms = snap.media.position_ms;
+            }
+            self.state.music_progress = if self.state.music_duration_ms > 0 {
+                (self.state.music_position_ms as f32 / self.state.music_duration_ms as f32)
+                    .clamp(0.0, 1.0)
+            } else {
+                new_progress
+            };
             self.state.beat_level = snap.beat_level;
             self.state.media_art = snap.media.artwork;
+            if track_changed {
+                self.state.clear_lyrics_for_new_song();
+                self.last_lyrics_req.clear();
+                self.lyrics_retry_after = None;
+                self.lyrics_retry_count = 0;
+            } else if media_cleared {
+                self.state.lyrics_lines.clear();
+                self.state.lyrics_offset_ms = 0;
+                self.state.lyrics_song_key.clear();
+                self.state.lyrics_status = LyricsLoadStatus::Idle;
+                self.state.lyric_slide.last_line.clear();
+                self.state.lyric_slide.slide_t = 1.0;
+                self.last_lyrics_req.clear();
+                self.lyrics_retry_after = None;
+                self.lyrics_retry_count = 0;
+            } else if pos_drifted {
+                if let Some(line) = self.state.current_lyric_line().map(str::to_string) {
+                    self.state.lyric_slide.sync_line(&line);
+                }
+            }
             if song_started_or_changed && self.state.wake_from_idle_bloom() {
                 self.wake_animation();
             }
@@ -1205,8 +1533,24 @@ impl AppRuntime {
                 changed = true;
             }
         }
-        if let Some(txt) = snap.new_clipboard_text {
-            if self.state.clipboard.push(txt) && self.state.expanded {
+        for item in snap.new_clipboard_items {
+            let pushed = match item {
+                ClipboardContent::Text(txt) => self.state.clipboard.push_text(txt),
+                ClipboardContent::Files(paths) => self.state.clipboard.push_files(paths),
+            };
+            if pushed {
+                self.state.clipboard_page = 0;
+                if self.state.expanded {
+                    changed = true;
+                }
+            }
+        }
+        if !snap.shelf_add_files.is_empty() {
+            let added = self.state.shelf.push_paths(&snap.shelf_add_files);
+            if added > 0 {
+                self.state.shelf_page = 0;
+                let _ = self.state.shelf.save_atomic(&self.shelf_path);
+                self.state.on_files_dropped_feedback();
                 changed = true;
             }
         }
@@ -1245,22 +1589,12 @@ impl AppRuntime {
             self.state.weather_desc = desc;
             changed = true;
         }
-        if let Some(lines) = snap.lyrics_update {
-            self.state.lyrics_lines = lines;
-            changed = true;
-        }
-        if (self.state.settings.lyrics_enabled || self.state.settings.idle_lyrics_enabled)
-            && self.state.music_playing
-        {
-            let key = format!("{}|{}", self.state.music_title, self.state.music_artist);
-            if key != self.last_lyrics_req && !self.state.music_title.is_empty() {
-                self.last_lyrics_req = key;
-                self.sensors.send(SensorCommand::FetchLyrics {
-                    title: self.state.music_title.clone(),
-                    artist: self.state.music_artist.clone(),
-                });
+        if let Some(lres) = snap.lyrics_update {
+            if self.apply_lyrics_result(lres) {
+                changed = true;
             }
         }
+        self.maybe_request_lyrics(false);
         if let Some(rates) = snap.rates_update {
             self.state.finance.rates_per_usd = rates;
             let _ = self.state.finance.save_atomic(&self.finance_path);
@@ -1448,17 +1782,60 @@ impl AppRuntime {
                 return;
             }
             UiAction::ShelfOpen(idx) => {
-                if let Some(item) = self.state.shelf.items.get(idx) {
-                    let arg = format!("/select,{}", item.path);
-                    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                if let Some(item) = self.state.shelf.items.get(idx).cloned() {
+                    if Path::new(&item.path).exists() {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .raw_arg(format!("/select,\"{}\"", item.path))
+                            .spawn();
+                    } else {
+                        self.state.status_toast = Some(format!(
+                            "Berkas tidak ditemukan: {}",
+                            item.name
+                        ));
+                        self.render_main();
+                    }
                 }
                 return;
             }
-            UiAction::ClipboardCopy(idx) => {
-                if let Some(txt) = self.state.clipboard.entries.get(idx) {
+            UiAction::ShelfCopyFile(idx) => {
+                if let Some(item) = self.state.shelf.items.get(idx) {
                     self.sensors
-                        .send(SensorCommand::CopyClipboard(txt.clone()));
+                        .send(SensorCommand::CopyClipboardFiles(vec![PathBuf::from(
+                            &item.path,
+                        )]));
                 }
+                return;
+            }
+            UiAction::ShelfCopyAll => {
+                let paths = self.state.shelf.all_paths();
+                if paths.is_empty() {
+                    self.state.status_toast = Some("Rak File kosong".to_string());
+                    self.render_main();
+                } else {
+                    self.sensors.send(SensorCommand::CopyClipboardFiles(paths));
+                }
+                return;
+            }
+            UiAction::ShelfAddFromClipboard => {
+                self.sensors.send(SensorCommand::ReadClipboardToShelf);
+                return;
+            }
+            UiAction::ClipboardCopy(idx) => {
+                if let Some(entry) = self.state.clipboard.entries.get(idx).cloned() {
+                    match entry {
+                        ClipboardItem::Text(txt) => {
+                            self.sensors.send(SensorCommand::CopyClipboard(txt));
+                        }
+                        ClipboardItem::Files(paths) => {
+                            let bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                            self.sensors.send(SensorCommand::CopyClipboardFiles(bufs));
+                        }
+                    }
+                }
+                return;
+            }
+            UiAction::ClipboardRefreshNow => {
+                self.sensors.send(SensorCommand::RefreshClipboardNow);
                 return;
             }
             UiAction::MasterVolumeStep(delta) => {
@@ -1477,12 +1854,8 @@ impl AppRuntime {
                 return;
             }
             UiAction::GuardAddDomainFromClipboard => {
-                let cand = self
-                    .state
-                    .clipboard
-                    .entries
-                    .first()
-                    .cloned()
+                let cand = read_clipboard_text_now()
+                    .or_else(|| self.state.clipboard.first_text().map(str::to_string))
                     .unwrap_or_default();
                 match self.state.guard.add_domain(&cand) {
                     Ok(dom) => {
@@ -1533,7 +1906,9 @@ impl AppRuntime {
                 return;
             }
             UiAction::NoteAddFromClipboard => {
-                if let Some(txt) = self.state.clipboard.entries.first().cloned() {
+                if let Some(txt) = read_clipboard_text_now()
+                    .or_else(|| self.state.clipboard.first_text().map(str::to_string))
+                {
                     if self.state.notes.add_quick_note(&txt, now_ms()) {
                         let _ = self.state.notes.save_atomic(&self.notes_path);
                         self.state.status_toast = Some("Catatan baru disimpan dari clipboard".to_string());
@@ -1609,12 +1984,8 @@ impl AppRuntime {
                 return;
             }
             UiAction::ImportIcsFromClipboard => {
-                let raw = self
-                    .state
-                    .clipboard
-                    .entries
-                    .first()
-                    .cloned()
+                let raw = read_clipboard_text_now()
+                    .or_else(|| self.state.clipboard.first_text().map(str::to_string))
                     .unwrap_or_default();
                 let events = parse_ics_events(&raw);
                 if events.is_empty() {
@@ -1642,7 +2013,9 @@ impl AppRuntime {
                 return;
             }
             UiAction::PrompterLoadClipboard => {
-                if let Some(txt) = self.state.clipboard.entries.first().cloned() {
+                if let Some(txt) = read_clipboard_text_now()
+                    .or_else(|| self.state.clipboard.first_text().map(str::to_string))
+                {
                     self.state.prompter.set_script(&txt);
                     let _ = self.state.prompter.save(&self.prompter_path);
                     self.sync_pro_windows();
@@ -1829,15 +2202,17 @@ impl AppRuntime {
         self.save_settings_if_needed(dirty);
         if matches!(
             action,
-            UiAction::ToggleLyricsMode | UiAction::ToggleIdleLyrics | UiAction::ToggleFloatingLyrics
-        ) && self.state.music_playing
-            && !self.state.music_title.is_empty()
-        {
-            self.last_lyrics_req.clear();
-            self.sensors.send(SensorCommand::FetchLyrics {
-                title: self.state.music_title.clone(),
-                artist: self.state.music_artist.clone(),
-            });
+            UiAction::ToggleLyricsMode
+                | UiAction::ToggleIdleLyrics
+                | UiAction::ToggleFloatingLyrics
+                | UiAction::LyricsReload
+        ) {
+            let force = matches!(action, UiAction::LyricsReload);
+            if force {
+                self.last_lyrics_req.clear();
+            }
+            self.maybe_request_lyrics(force);
+            self.sync_living_idle_timer();
         }
         if matches!(action, UiAction::SelectRecentColor(_)) {
             self.sensors
@@ -1955,7 +2330,10 @@ impl AppRuntime {
         ) {
             let _ = self.state.finance.save_atomic(&self.finance_path);
         }
-        if matches!(action, UiAction::ShelfClear) {
+        if matches!(
+            action,
+            UiAction::ShelfClear | UiAction::ShelfRemove(_) | UiAction::ClipboardSendToShelf(_)
+        ) {
             let _ = self.state.shelf.save_atomic(&self.shelf_path);
         }
         if self.state.settings.hide_windows_banners != prev_banners {
@@ -2512,7 +2890,7 @@ unsafe extern "system" fn main_wnd_proc(
             return nchittest_lresult(inside);
         }
         WM_MOUSEMOVE => {
-            with_app(|app| {
+            let drag_out_paths: Option<Vec<PathBuf>> = with_app(|app| {
                 if !app.tracking_mouse {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2537,9 +2915,19 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     // Tetap tahan selama PendingPress (tremor sentuh <= 8 dip) agar tidak bentrok dengan hover
-                    return;
+                    return None;
                 }
                 let (lx, ly) = lparam_xy_dip(lparam, app.dpi);
+                if let Some(cand) = app.pending_shelf_drag {
+                    if should_start_shelf_drag_out(cand.start_x, cand.start_y, lx, ly) {
+                        app.pending_shelf_drag = None;
+                        if let Some(item) = app.state.shelf.items.get(cand.idx) {
+                            app.dragging_shelf_out = true;
+                            return Some(vec![PathBuf::from(&item.path)]);
+                        }
+                    }
+                    return None;
+                }
                 if !app.state.expanded {
                     let inside = app
                         .last_hit_area
@@ -2575,7 +2963,28 @@ unsafe extern "system" fn main_wnd_proc(
                         app.render_main();
                     }
                 }
-            });
+                None
+            })
+            .flatten();
+            if let Some(paths) = drag_out_paths {
+                let _ = ReleaseCapture();
+                let outcome = start_ole_file_drag_out(&paths);
+                with_app(|app| {
+                    app.dragging_shelf_out = false;
+                    app.outside_hover_ticks = 0;
+                    match outcome {
+                        Ok(eff) if eff != DROPEFFECT_NONE => {
+                            app.state.status_toast =
+                                Some("Berkas berhasil diseret keluar dari Rak".to_string());
+                        }
+                        Err(e) => {
+                            app.state.status_toast = Some(format!("Seret berkas gagal: {e}"));
+                        }
+                        Ok(_) => {}
+                    }
+                    app.render_main();
+                });
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -2623,9 +3032,19 @@ unsafe extern "system" fn main_wnd_proc(
             let need_capture = with_app(|app| {
                 app.cancel_hover_expand_timer();
                 app.cancel_hover_close_timer();
+                app.pending_shelf_drag = None;
                 let (lx, ly) = lparam_xy_dip(lparam, app.dpi);
                 if app.state.expanded {
                     if let Some(act) = app.main_hits.hit_test(lx, ly) {
+                        if let UiAction::ShelfOpen(idx) = act {
+                            // Tahan sebentar untuk membedakan klik buka Explorer vs Drag-Out OLE file keluar notch!
+                            app.pending_shelf_drag = Some(ShelfDragCandidate {
+                                idx,
+                                start_x: lx,
+                                start_y: ly,
+                            });
+                            return true;
+                        }
                         app.dispatch_action(act);
                     }
                     false
@@ -2646,8 +3065,11 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONUP => {
             // Evaluasi pointer_up SEBELUM ReleaseCapture() (dan di luar borrow saat ReleaseCapture),
             // karena ReleaseCapture() memicu WM_CAPTURECHANGED secara sinkron di Win32.
-            let should_release = with_app(|app| {
+            let (should_release, deferred_open_idx) = with_app(|app| {
                 app.cancel_hover_expand_timer();
+                if let Some(cand) = app.pending_shelf_drag.take() {
+                    return (true, Some(cand.idx));
+                }
                 let was_pressing = app.state.drag.is_pressing_or_dragging();
                 if !app.state.expanded && was_pressing {
                     let _ = app.state.on_idle_pointer_up();
@@ -2659,19 +3081,25 @@ unsafe extern "system" fn main_wnd_proc(
                     app.wake_animation();
                     app.sensors.set_expanded(app.state.expanded);
                     app.sync_expanded_watchers();
-                    true
+                    (true, None)
                 } else {
-                    was_pressing
+                    (was_pressing, None)
                 }
             })
-            .unwrap_or(false);
+            .unwrap_or((false, None));
             if should_release {
                 let _ = ReleaseCapture();
+            }
+            if let Some(idx) = deferred_open_idx {
+                with_app(|app| {
+                    app.dispatch_action(UiAction::ShelfOpen(idx));
+                });
             }
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
             with_app(|app| {
+                app.pending_shelf_drag = None;
                 if app.state.drag.is_pressing_or_dragging() {
                     app.state
                         .drag
@@ -2719,18 +3147,31 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_SENSOR_UPDATE => {
             with_app(|app| {
+                let mut any_changed = false;
+                if let Some(lres) = app.sensors.take_lyrics_result() {
+                    if app.apply_lyrics_result(lres) {
+                        any_changed = true;
+                    }
+                }
                 if let Some(snap) = app.sensors.take_latest() {
                     if app.apply_sensor_snapshot(snap) {
-                        app.render_main();
-                        if app.state.settings_open {
-                            app.render_settings();
-                        }
-                        if !app.state.expanded
-                            && !app.state.settings_open
-                            && !app.state.palette_open
-                        {
-                            app.trim_idle_memory_throttled();
-                        }
+                        any_changed = true;
+                    }
+                }
+                app.sync_living_idle_timer();
+                if any_changed {
+                    app.render_main();
+                    if app.state.floating_lyrics_open {
+                        app.sync_pro_windows();
+                    }
+                    if app.state.settings_open {
+                        app.render_settings();
+                    }
+                    if !app.state.expanded
+                        && !app.state.settings_open
+                        && !app.state.palette_open
+                    {
+                        app.trim_idle_memory_throttled();
                     }
                 }
             });
@@ -2806,6 +3247,14 @@ unsafe extern "system" fn main_wnd_proc(
                                     });
                                 }
                             }
+                            // Auto-retry fetch lirik bila percobaan sebelumnya gagal jaringan (maks 2x, jeda 6 detik)
+                            if let Some(retry_at) = app.lyrics_retry_after {
+                                if Instant::now() >= retry_at {
+                                    app.lyrics_retry_after = None;
+                                    app.last_lyrics_req.clear();
+                                    app.maybe_request_lyrics(false);
+                                }
+                            }
                             if dirty {
                                 app.render_main();
                                 if app.state.standby_open
@@ -2830,19 +3279,39 @@ unsafe extern "system" fn main_wnd_proc(
                                 .clamp(16, 250) as u32;
                             app.last_living_tick = now_t;
 
-                            let bloom_vis = !app.state.expanded
-                                && app.state.drag.can_expand_menu()
-                                && app.state.is_bloom_visual_active();
-                            if app.state.expanded
-                                || app.anim_timer_active
-                                || app.state.settings.reduced_motion
-                                || !app.state.drag.can_expand_menu()
-                                || (!bloom_vis && !app.state.settings.show_idle_blink)
-                            {
+                            if app.anim_timer_active {
                                 app.sync_living_idle_timer();
                                 return;
                             }
-                            if bloom_vis {
+
+                            // 1. Jam lirik & progress lokal hemat daya (0 GPU draw sampai baris/detik berubah!)
+                            let mut rendered_main = false;
+                            if app.state.music_playing && app.state.advance_music_clock(dt_ms) {
+                                let should_slide_idle = !app.state.expanded
+                                    && app.state.settings.idle_lyrics_enabled
+                                    && !app.state.settings.reduced_motion
+                                    && !app.state.idle_bloom_active
+                                    && app.state.lyric_slide.slide_t < 1.0;
+                                if should_slide_idle {
+                                    app.wake_animation();
+                                } else if !app.state.expanded
+                                    || app.state.active_page == NotchPage::Music
+                                {
+                                    app.render_main();
+                                    rendered_main = true;
+                                }
+                                if app.state.floating_lyrics_open {
+                                    app.sync_pro_windows();
+                                }
+                                if app.anim_timer_active {
+                                    return;
+                                }
+                            }
+
+                            let bloom_vis = !app.state.expanded
+                                && app.state.drag.can_expand_menu()
+                                && app.state.is_bloom_visual_active();
+                            if bloom_vis && !app.state.settings.reduced_motion {
                                 // Bangun instan jika user berinteraksi (mouse/keyboard/klik) saat Auto-Idle Bloom aktif
                                 if app.state.idle_bloom_active {
                                     let (_, cur_dw) = query_user_input_idle();
@@ -2870,10 +3339,17 @@ unsafe extern "system" fn main_wnd_proc(
                                         dt_ms,
                                         app.state.settings.reduced_motion,
                                     );
-                                    app.render_main();
+                                    if !rendered_main {
+                                        app.render_main();
+                                    }
                                 }
                                 app.sync_living_idle_timer();
-                            } else {
+                            } else if !app.state.expanded
+                                && app.state.drag.can_expand_menu()
+                                && !app.state.settings.reduced_motion
+                                && app.state.settings.show_idle_blink
+                                && !app.state.music_playing
+                            {
                                 let cursor_moved = app.update_companion_cursor_gaze();
                                 let active_motion = cursor_moved
                                     || app.state.companion.needs_active_idle_render()
@@ -2885,8 +3361,12 @@ unsafe extern "system" fn main_wnd_proc(
                                         dt_ms,
                                         app.state.settings.reduced_motion,
                                     );
-                                    app.render_main();
+                                    if !rendered_main {
+                                        app.render_main();
+                                    }
                                 }
+                                app.sync_living_idle_timer();
+                            } else {
                                 app.sync_living_idle_timer();
                             }
                         });
@@ -2919,6 +3399,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
                             if app.state.expanded
                                 && !lbtn_down
+                                && !app.dragging_shelf_out
                                 && !app.cursor_in_main_hit_area()
                             {
                                 app.state.on_hover_leave();
@@ -2938,7 +3419,10 @@ unsafe extern "system" fn main_wnd_proc(
                         let rbtn_down =
                             (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
                         with_app(|app| {
-                            if !app.state.expanded || app.state.settings.pinned {
+                            if !app.state.expanded
+                                || app.state.settings.pinned
+                                || app.dragging_shelf_out
+                            {
                                 app.outside_hover_ticks = 0;
                                 return;
                             }
@@ -2989,6 +3473,11 @@ unsafe extern "system" fn main_wnd_proc(
                     .as_millis()
                     .clamp(4, 34) as u32;
                 app.last_tick = now;
+                let lyrics_vsync_dirty = if app.state.music_playing {
+                    app.state.advance_music_clock(dt_ms)
+                } else {
+                    false
+                };
                 if !app.state.expanded {
                     if app.state.is_bloom_visual_active() {
                         let beat_sample = app.sensors.take_live_beat();
@@ -3011,7 +3500,9 @@ unsafe extern "system" fn main_wnd_proc(
                 {
                     app.render_settings();
                 }
-                if app.state.prompter.open && app.state.prompter.playing {
+                if (app.state.prompter.open && app.state.prompter.playing)
+                    || (lyrics_vsync_dirty && app.state.floating_lyrics_open)
+                {
                     app.sync_pro_windows();
                 }
                 if !moving {
@@ -3119,7 +3610,9 @@ unsafe extern "system" fn main_wnd_proc(
                     return true;
                 }
                 if ctrl_down && vk == VK_V.0 {
-                    if let Some(clip) = app.state.clipboard.entries.first().cloned() {
+                    if let Some(clip) = read_clipboard_text_now()
+                        .or_else(|| app.state.clipboard.first_text().map(str::to_string))
+                    {
                         if let Some(inp) = &mut app.state.inline_input {
                             for ch in clip.chars().take(120) {
                                 inp.push_char(ch);
@@ -3309,7 +3802,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 } else if vk == VK_RETURN.0 && focus == SettingsInlineFocus::GuardAddDomain {
                     app.dispatch_action(UiAction::SettingsSubmitGuardAdd);
                 } else if ctrl_down && vk == VK_V.0 {
-                    if let Some(clip) = app.state.clipboard.entries.first().cloned() {
+                    if let Some(clip) = read_clipboard_text_now()
+                        .or_else(|| app.state.clipboard.first_text().map(str::to_string))
+                    {
                         let target = match focus {
                             SettingsInlineFocus::GuardAddDomain => &mut app.state.settings_guard_input,
                             SettingsInlineFocus::GuardSearch => {
@@ -4264,6 +4759,41 @@ mod tests {
         assert!(!should_arm_ole_drop_tray(true, true, true));
         // Hanya file CF_HDROP nyata saat Anchored & idle
         assert!(should_arm_ole_drop_tray(false, true, true));
+    }
+
+    #[test]
+    fn should_start_shelf_drag_out_respects_threshold() {
+        assert!(!should_start_shelf_drag_out(100.0, 50.0, 102.0, 52.0));
+        assert!(should_start_shelf_drag_out(100.0, 50.0, 106.5, 50.0));
+        assert!(should_start_shelf_drag_out(100.0, 50.0, 104.0, 55.0));
+    }
+
+    #[test]
+    fn shell_file_data_object_roundtrips_temp_file_paths_for_ole_drag_out() {
+        let _ole = OleGuard::init();
+        let dir = std::env::temp_dir().join("macbook_notch_ole_drag_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let f1 = dir.join("contoh satu.txt");
+        let f2 = dir.join("laporan_final.pdf");
+        std::fs::write(&f1, b"hello").expect("tulis f1");
+        std::fs::write(&f2, b"%PDF").expect("tulis f2");
+
+        let data_obj =
+            create_shell_file_data_object(&[f1.clone(), f2.clone()]).expect("IDataObject Shell");
+        assert!(
+            data_object_has_hdrop(&data_obj),
+            "IDataObject hasil Drag-Out wajib menyediakan format CF_HDROP"
+        );
+        let extracted = extract_paths_from_data_object(&data_obj);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(extracted.len(), 2);
+        assert!(extracted
+            .iter()
+            .any(|p| p.file_name() == f1.file_name()));
+        assert!(extracted
+            .iter()
+            .any(|p| p.file_name() == f2.file_name()));
     }
 
     #[test]

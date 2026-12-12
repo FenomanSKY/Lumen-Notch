@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Render 5 bentuk Idle Notch + Garis Bloom Glass Island + Animasi Idle Aya Notch + Live Lyrics Ticker + Notif Adaptif Lebar & Bloom Tepi Warna Aplikasi
+// [Diubah oleh Gemini - 2026-12-13] Live Lyrics Ticker lebih lega (hingga 54 karakter & 460 dip) tanpa terpotong dini + 5 bentuk Idle Notch & Bloom Glass Island
 
 use crate::canvas::{Canvas, TextAlign, TextWeight};
 use crate::icons::{draw_icon, IconKind};
@@ -328,8 +328,9 @@ pub fn render_idle_with_y_offset(
         if let Some(lyric) = state.current_lyric_line() {
             if !lyric.trim().is_empty() {
                 let scale = f32::from(state.settings.scale_percent) / 100.0;
-                let char_cnt = lyric.chars().count().min(36) as f32;
-                let lw = (84.0 + char_cnt * 6.0).clamp(220.0, 336.0) * scale;
+                let max_chars = 54usize;
+                let char_cnt = lyric.chars().count().min(max_chars) as f32;
+                let lw = (92.0 + char_cnt * 6.35).clamp(232.0, 460.0) * scale;
                 let lw = lw.min(canvas_w - 32.0);
                 let lx = (canvas_w - lw) * 0.5 + ox;
                 let lr = RectF::new(lx, geo.primary.y, lw, geo.primary.h);
@@ -360,8 +361,8 @@ pub fn render_idle_with_y_offset(
                 );
                 let tx = lr.x + 11.0 * scale + ic_sz + 7.0;
                 let tw = (lr.right() - 11.0 * scale - eq_w - 7.0 - tx).max(40.0);
-                let shown: String = if lyric.chars().count() > 36 {
-                    format!("{}…", lyric.chars().take(35).collect::<String>())
+                let shown: String = if lyric.chars().count() > max_chars {
+                    format!("{}…", lyric.chars().take(max_chars - 1).collect::<String>())
                 } else {
                     lyric.to_string()
                 };

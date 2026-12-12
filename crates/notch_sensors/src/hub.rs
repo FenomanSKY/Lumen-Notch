@@ -1,10 +1,13 @@
-// [Diubah oleh Gemini - 2026-12-12] Lazy/on-demand sensor polling (hemat CPU/RAM/Handle saat idle) + Kanal lock-free BeatLoopback WASAPI 30Hz identik Glass Island
+// [Diubah oleh Gemini - 2026-12-13] Sub-detik clipboard monitor (teks + CF_HDROP anti-miss), Copy File, ReadClipboardToShelf, & hasil ZIP/Konversi masuk Rak otomatis
 
 use crate::audio_synth::SoundEngine;
 use crate::audio_win::{sample_audio_sessions, toggle_mute_pid, MasterPeakMeter};
 use crate::banner_win::BannerSuppressor;
 use crate::beat_win::BeatLoopback;
-use crate::clipboard_win::{copy_text_to_clipboard, ClipboardMonitor};
+use crate::clipboard_win::{
+    copy_files_to_clipboard, copy_text_to_clipboard, extract_existing_paths_from_text,
+    ClipboardContent, ClipboardMonitor,
+};
 use crate::desktop_pro_win::{
     detect_whatsapp_incoming_call, empty_recycle_bin, enumerate_dock_items,
     get_active_foreground_app, get_foreground_window_menus, get_master_volume_pct,
@@ -20,8 +23,8 @@ use crate::guard_win::{
 use crate::lan_transfer::LanTransferServer;
 use crate::media_win::MediaMonitor;
 use crate::net_win::{
-    ask_gemini_byok_mode, fetch_lyrics_lrclib, fetch_rates_frankfurter, fetch_weather_open_meteo,
-    has_saved_ai_key, save_ai_key_dpapi,
+    ask_gemini_byok_mode, fetch_lyrics_lrclib_smart, fetch_rates_frankfurter,
+    fetch_weather_open_meteo, has_saved_ai_key, save_ai_key_dpapi,
 };
 use crate::notifications_win::WindowsNotificationMonitor;
 use crate::privacy_win::read_privacy_status;
@@ -32,7 +35,7 @@ use crate::snip_ocr_win::{
 use crate::system_win::SystemMetricsMonitor;
 use crate::tokens_win::scan_ai_tokens_today;
 use crate::voice_memo_win::VoiceMemoRecorder;
-use crate::{SensorCommand, SensorSnapshot, WM_APP_SENSOR_UPDATE};
+use crate::{LyricsFetchResult, SensorCommand, SensorSnapshot, WM_APP_SENSOR_UPDATE};
 use chrono::Local;
 use notch_core::bloom::MediaBeatSample;
 use notch_core::guard::{now_ms, GuardDoc};
@@ -84,6 +87,7 @@ impl SharedBeatState {
 pub struct SensorHub {
     cmd_tx: Sender<SensorCommand>,
     latest: Arc<Mutex<Option<SensorSnapshot>>>,
+    lyrics_ready: Arc<Mutex<Option<LyricsFetchResult>>>,
     expanded_flag: Arc<AtomicBool>,
     bloom_mode_flag: Arc<AtomicBool>,
     dock_active_flag: Arc<AtomicBool>,
@@ -96,6 +100,7 @@ impl SensorHub {
     pub fn start(target_hwnd: HWND) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SensorCommand>();
         let latest = Arc::new(Mutex::new(None));
+        let lyrics_ready = Arc::new(Mutex::new(None));
         let expanded_flag = Arc::new(AtomicBool::new(false));
         let bloom_mode_flag = Arc::new(AtomicBool::new(false));
         let dock_active_flag = Arc::new(AtomicBool::new(false));
@@ -104,6 +109,7 @@ impl SensorHub {
 
         let hwnd_raw = target_hwnd.0 as usize;
         let latest_bg = Arc::clone(&latest);
+        let lyrics_bg = Arc::clone(&lyrics_ready);
         let expanded_bg = Arc::clone(&expanded_flag);
         let bloom_bg = Arc::clone(&bloom_mode_flag);
         let dock_bg = Arc::clone(&dock_active_flag);
@@ -117,6 +123,7 @@ impl SensorHub {
                     hwnd_raw,
                     cmd_rx,
                     latest_bg,
+                    lyrics_bg,
                     expanded_bg,
                     bloom_bg,
                     dock_bg,
@@ -129,6 +136,7 @@ impl SensorHub {
         Self {
             cmd_tx,
             latest,
+            lyrics_ready,
             expanded_flag,
             bloom_mode_flag,
             dock_active_flag,
@@ -178,6 +186,11 @@ impl SensorHub {
     pub fn take_latest(&self) -> Option<SensorSnapshot> {
         self.latest.lock().ok().and_then(|mut g| g.take())
     }
+
+    /// Mengambil hasil fetch lirik LRCLIB non-blocking secara instan (`0 ms` tunggu siklus sensor).
+    pub fn take_lyrics_result(&self) -> Option<LyricsFetchResult> {
+        self.lyrics_ready.lock().ok().and_then(|mut g| g.take())
+    }
 }
 
 impl Drop for SensorHub {
@@ -194,6 +207,7 @@ fn run_worker(
     hwnd_raw: usize,
     cmd_rx: Receiver<SensorCommand>,
     latest: Arc<Mutex<Option<SensorSnapshot>>>,
+    lyrics_ready: Arc<Mutex<Option<LyricsFetchResult>>>,
     expanded_flag: Arc<AtomicBool>,
     bloom_mode_flag: Arc<AtomicBool>,
     dock_active_flag: Arc<AtomicBool>,
@@ -249,12 +263,13 @@ fn run_worker(
 
     // Buffer kejadian sekali-kirim yang muncul akibat perintah pengguna
     let mut pending_weather: Option<(i16, String)> = None;
-    let mut pending_lyrics: Option<Vec<notch_core::navigation::LyricLine>> = None;
     let mut pending_rates: Option<BTreeMap<String, f64>> = None;
     let mut pending_ocr: Option<String> = None;
     let mut pending_color: Option<String> = None;
     let mut pending_ai_reply: Option<String> = None;
     let mut pending_toast: Option<String> = None;
+    let mut pending_clip_items: Vec<ClipboardContent> = Vec::new();
+    let mut pending_shelf_files: Vec<PathBuf> = Vec::new();
 
     loop {
         let expanded = expanded_flag.load(Ordering::Relaxed);
@@ -341,9 +356,11 @@ fn run_worker(
             last_downloads_at = Instant::now();
         }
 
-        let new_clipboard_text = clip_mon.poll_new_text();
-        if let Some(ref txt) = new_clipboard_text {
-            last_clip_text = txt.clone();
+        if let Some(clip_item) = clip_mon.poll_new_content() {
+            if let ClipboardContent::Text(ref txt) = clip_item {
+                last_clip_text = txt.clone();
+            }
+            pending_clip_items.push(clip_item);
         }
 
         // Focus Guard + Screen Time aktif terus di latar (ringan, cache 0-alokasi & throttled UIA)
@@ -452,14 +469,15 @@ fn run_worker(
             ai_est_cost_usd: cached_tokens.est_cost_usd,
             codex_limit_pct: cached_tokens.codex_limit_pct,
             downloads: cached_downloads.clone(),
-            new_clipboard_text,
+            new_clipboard_items: std::mem::take(&mut pending_clip_items),
+            shelf_add_files: std::mem::take(&mut pending_shelf_files),
             guard_alert: guard_upd.alert,
             guard_hosts_applied: guard_upd.hosts_applied,
             guard_helper_installed: guard_upd.helper_installed,
             guard_lock_remaining_secs: guard_upd.locked_remaining_secs,
             screen_time: guard_upd.screen_time,
             weather_update: pending_weather.take(),
-            lyrics_update: pending_lyrics.take(),
+            lyrics_update: None,
             rates_update: pending_rates.take(),
             ocr_result: pending_ocr.take(),
             picked_color_hex: pending_color.take(),
@@ -532,6 +550,10 @@ fn run_worker(
             };
             match cmd_rx.recv_timeout(step) {
                 Err(RecvTimeoutError::Timeout) => {
+                    // Cek perubahan clipboard sangat ringan (1 syscall GetClipboardSequenceNumber) agar Ctrl+C cepat tidak terlewat!
+                    if clip_mon.has_changed() {
+                        break Err(RecvTimeoutError::Timeout);
+                    }
                     if last_notif_check.elapsed() >= Duration::from_millis(340) {
                         last_notif_check = Instant::now();
                         if notif_mon.has_changed() {
@@ -627,9 +649,81 @@ fn run_worker(
                 }
             }
             Ok(SensorCommand::CopyClipboard(text)) => {
-                let _ = copy_text_to_clipboard(&text);
-                last_clip_text = text;
+                if copy_text_to_clipboard(&text) {
+                    clip_mon.sync_sequence();
+                    last_clip_text = text;
+                    pending_toast = Some("Teks disalin ke clipboard".to_string());
+                } else {
+                    pending_toast = Some("Gagal menyalin teks (clipboard sedang sibuk)".to_string());
+                }
             }
+            Ok(SensorCommand::CopyClipboardFiles(paths)) => match copy_files_to_clipboard(&paths) {
+                Ok(n) => {
+                    clip_mon.sync_sequence();
+                    pending_toast = Some(if n == 1 {
+                        "1 berkas disalin — siap Ctrl+V!".to_string()
+                    } else {
+                        format!("{n} berkas disalin — siap Ctrl+V!")
+                    });
+                }
+                Err(e) => pending_toast = Some(format!("Salin berkas gagal: {e}")),
+            },
+            Ok(SensorCommand::ReadClipboardToShelf) => match clip_mon.read_current_content() {
+                Some(ClipboardContent::Files(paths)) => {
+                    let existing: Vec<PathBuf> = paths
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists())
+                        .collect();
+                    if existing.is_empty() {
+                        pending_toast =
+                            Some("Berkas di clipboard sudah tidak ada di disk".to_string());
+                    } else {
+                        let cnt = existing.len();
+                        pending_shelf_files.extend(existing);
+                        pending_toast = Some(format!(
+                            "{cnt} berkas dari clipboard dititipkan ke Rak"
+                        ));
+                    }
+                }
+                Some(ClipboardContent::Text(txt)) => {
+                    let found = extract_existing_paths_from_text(&txt);
+                    if !found.is_empty() {
+                        let cnt = found.len();
+                        pending_shelf_files.extend(found);
+                        pending_toast = Some(format!(
+                            "{cnt} berkas dari path clipboard dititipkan ke Rak"
+                        ));
+                    } else {
+                        last_clip_text = txt.clone();
+                        pending_clip_items.push(ClipboardContent::Text(txt));
+                        pending_toast = Some(
+                            "Clipboard berisi teks (tersimpan di Riwayat Copy, bukan berkas)"
+                                .to_string(),
+                        );
+                    }
+                }
+                None => {
+                    pending_toast =
+                        Some("Clipboard kosong — salin berkas di Explorer dulu".to_string());
+                }
+            },
+            Ok(SensorCommand::RefreshClipboardNow) => match clip_mon.read_current_content() {
+                Some(item) => {
+                    if let ClipboardContent::Text(ref t) = item {
+                        last_clip_text = t.clone();
+                    }
+                    let label = match &item {
+                        ClipboardContent::Files(v) => format!("{} berkas terbaca dari clipboard", v.len()),
+                        ClipboardContent::Text(_) => "Teks clipboard saat ini diperbarui".to_string(),
+                    };
+                    pending_clip_items.push(item);
+                    pending_toast = Some(label);
+                }
+                None => {
+                    pending_toast = Some("Clipboard kosong atau terproteksi".to_string());
+                }
+            },
             Ok(SensorCommand::UpdateGuardConfig {
                 doc,
                 screen_time_enabled: st,
@@ -679,19 +773,25 @@ fn run_worker(
             }
             Ok(SensorCommand::CompressShelfZip(paths)) => match compress_paths_to_zip(&paths) {
                 Ok(out) => {
-                    pending_toast = Some(format!(
-                        "ZIP siap: {}",
-                        out.file_name().and_then(|s| s.to_str()).unwrap_or("arsip.zip")
-                    ));
+                    let fname = out
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("arsip.zip")
+                        .to_string();
+                    pending_shelf_files.push(out);
+                    pending_toast = Some(format!("ZIP siap & masuk Rak: {fname}"));
                 }
                 Err(e) => pending_toast = Some(format!("Kompres gagal: {e}")),
             },
             Ok(SensorCommand::ConvertShelfFirst(path)) => match convert_shelf_file(&path) {
                 Ok(out) => {
-                    pending_toast = Some(format!(
-                        "Konversi selesai: {}",
-                        out.file_name().and_then(|s| s.to_str()).unwrap_or("hasil")
-                    ));
+                    let fname = out
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("hasil")
+                        .to_string();
+                    pending_shelf_files.push(out);
+                    pending_toast = Some(format!("Konversi masuk Rak: {fname}"));
                 }
                 Err(e) => pending_toast = Some(format!("Konversi gagal: {e}")),
             },
@@ -745,20 +845,57 @@ fn run_worker(
                     pending_weather = Some(w);
                 }
             }
-            Ok(SensorCommand::FetchLyrics { title, artist }) => {
-                let key = format!("{title}|{artist}");
-                if key != last_lyrics_key {
-                    last_lyrics_key = key;
-                    if let Ok(lines) = fetch_lyrics_lrclib(&title, &artist) {
-                        pending_lyrics = Some(lines);
-                    }
+            Ok(SensorCommand::FetchLyrics {
+                song_key,
+                title,
+                artist,
+                duration_ms,
+                force_retry,
+            }) => {
+                if force_retry || song_key != last_lyrics_key {
+                    last_lyrics_key = song_key.clone();
+                    let ready_slot = Arc::clone(&lyrics_ready);
+                    let _ = thread::Builder::new()
+                        .name("notch-lyrics-bg".to_string())
+                        .spawn(move || {
+                            let outcome = match fetch_lyrics_lrclib_smart(
+                                &title,
+                                &artist,
+                                duration_ms,
+                                force_retry,
+                            ) {
+                                Ok((lines, synced)) => LyricsFetchResult {
+                                    song_key,
+                                    lines,
+                                    synced,
+                                    failed: false,
+                                },
+                                Err(_) => LyricsFetchResult {
+                                    song_key,
+                                    lines: Vec::new(),
+                                    synced: false,
+                                    failed: true,
+                                },
+                            };
+                            if let Ok(mut g) = ready_slot.lock() {
+                                *g = Some(outcome);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut core::ffi::c_void)),
+                                    WM_APP_SENSOR_UPDATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
                 }
             }
             Ok(SensorCommand::SaveAiKeyFromClipboard) => {
-                let txt = clip_mon
-                    .poll_new_text()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| last_clip_text.clone());
+                let txt = match clip_mon.read_current_content() {
+                    Some(ClipboardContent::Text(s)) if !s.trim().is_empty() => s,
+                    _ => last_clip_text.clone(),
+                };
                 match save_ai_key_dpapi(&txt) {
                     Ok(()) => {
                         ai_key_cached = true;
@@ -775,13 +912,15 @@ fn run_worker(
                 Err(e) => pending_toast = Some(e),
             },
             Ok(SensorCommand::AskAiFromClipboard { mode, fast_model }) => {
-                let prompt = clip_mon
-                    .poll_new_text()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| last_clip_text.clone());
+                let prompt = match clip_mon.read_current_content() {
+                    Some(ClipboardContent::Text(s)) if !s.trim().is_empty() => s,
+                    _ => last_clip_text.clone(),
+                };
                 match ask_gemini_byok_mode(&prompt, mode, fast_model) {
                     Ok(ans) => {
-                        let _ = copy_text_to_clipboard(&ans);
+                        if copy_text_to_clipboard(&ans) {
+                            clip_mon.sync_sequence();
+                        }
                         pending_ai_reply = Some(ans);
                         pending_toast = Some("Jawaban AI disalin ke clipboard".to_string());
                     }
@@ -928,8 +1067,15 @@ fn merge_pending_snapshot(
         }
         (None, None) => None,
     };
-    if next.new_clipboard_text.is_none() {
-        next.new_clipboard_text = prev.new_clipboard_text;
+    if !prev.new_clipboard_items.is_empty() {
+        let mut combined = prev.new_clipboard_items;
+        combined.extend(next.new_clipboard_items);
+        next.new_clipboard_items = combined;
+    }
+    if !prev.shelf_add_files.is_empty() {
+        let mut combined = prev.shelf_add_files;
+        combined.extend(next.shelf_add_files);
+        next.shelf_add_files = combined;
     }
     if next.guard_alert.is_none() {
         next.guard_alert = prev.guard_alert;
@@ -1002,5 +1148,30 @@ mod tests {
         assert_eq!(notifs.len(), 1);
         assert_eq!(notifs[0].id, 42);
         assert_eq!(merged.toast_message.as_deref(), Some("Init"));
+    }
+
+    #[test]
+    fn merge_pending_snapshot_preserves_rapid_clipboard_and_shelf_events() {
+        let s1 = SensorSnapshot {
+            new_clipboard_items: vec![ClipboardContent::Text("teks-1".into())],
+            shelf_add_files: vec![PathBuf::from("C:\\tmp\\arsip.zip")],
+            ..SensorSnapshot::default()
+        };
+        let s2 = SensorSnapshot {
+            new_clipboard_items: vec![ClipboardContent::Files(vec!["C:\\tmp\\foto.png".into()])],
+            shelf_add_files: vec![PathBuf::from("C:\\tmp\\konversi.pdf")],
+            ..SensorSnapshot::default()
+        };
+        let merged = merge_pending_snapshot(Some(s1), s2);
+        assert_eq!(merged.new_clipboard_items.len(), 2);
+        assert_eq!(
+            merged.new_clipboard_items[0],
+            ClipboardContent::Text("teks-1".into())
+        );
+        assert_eq!(
+            merged.new_clipboard_items[1],
+            ClipboardContent::Files(vec!["C:\\tmp\\foto.png".into()])
+        );
+        assert_eq!(merged.shelf_add_files.len(), 2);
     }
 }

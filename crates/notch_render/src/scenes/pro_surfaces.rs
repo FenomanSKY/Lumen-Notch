@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-10] Render permukaan Windows Pro Suite (Dock Material + Stacks + DWM Preview Chrome, Top Bar Menu + Control Center Flyout, & Multi-Widget 10 Jenis)
+// [Diubah oleh Gemini - 2026-12-13] Floating Lyrics 2-baris (aktif + pratinjau bait berikut + status muat + tombol muat ulang) & permukaan Windows Pro Suite
 
 use crate::canvas::{Canvas, TextAlign, TextWeight};
 use crate::icons::{draw_icon, IconKind};
@@ -9,7 +9,7 @@ use notch_core::dock::{
     DockMaterial, DockStackKind,
 };
 use notch_core::layout::RectF;
-use notch_core::navigation::{format_hsl_from_rgb, ShellState, UiAction};
+use notch_core::navigation::{format_hsl_from_rgb, LyricsLoadStatus, ShellState, UiAction};
 use notch_core::prayer::format_hm;
 use notch_core::settings::DesktopWidgetMode;
 use notch_core::theme::{Rgba, ThemePalette};
@@ -189,18 +189,81 @@ pub fn render_floating_lyrics_window(
     c.fill_rounded_rect(shell, 18.0, p.shell_bg.with_alpha(0.92));
     c.stroke_rounded_rect(shell, 18.0, 0.9, Rgba::from_hex(0xFFFFFF, 0.12));
 
-    let line = state
-        .current_lyric_line()
-        .unwrap_or("Menunggu lirik tersinkronisasi (LRCLIB)...");
-    c.draw_text(
-        line,
-        RectF::new(shell.x + 14.0, shell.y + 4.0, shell.w - 52.0, shell.h - 8.0),
-        13.5,
-        TextWeight::SemiBold,
-        TextAlign::Center,
-        p.text_primary,
-    );
+    let text_x = shell.x + 14.0;
+    let text_w = (shell.w - 72.0).max(80.0);
+    let (_, cur_l, next_l) = state.current_lyric_window();
+    if let Some(cur) = cur_l {
+        if let Some(next) = next_l {
+            c.draw_text(
+                cur,
+                RectF::new(text_x, shell.y + 4.0, text_w, 22.0),
+                12.8,
+                TextWeight::Bold,
+                TextAlign::Center,
+                p.text_primary,
+            );
+            c.draw_text(
+                next,
+                RectF::new(text_x, shell.y + 25.0, text_w, 16.0),
+                9.6,
+                TextWeight::Medium,
+                TextAlign::Center,
+                p.text_secondary.with_alpha(0.75),
+            );
+        } else {
+            c.draw_text(
+                cur,
+                RectF::new(text_x, shell.y + 4.0, text_w, shell.h - 8.0),
+                13.2,
+                TextWeight::SemiBold,
+                TextAlign::Center,
+                p.text_primary,
+            );
+        }
+    } else if let Some(upcoming) = next_l {
+        c.draw_text(
+            "♪ Intro musik…",
+            RectF::new(text_x, shell.y + 4.0, text_w, 20.0),
+            11.8,
+            TextWeight::Bold,
+            TextAlign::Center,
+            p.accent_green,
+        );
+        c.draw_text(
+            upcoming,
+            RectF::new(text_x, shell.y + 24.0, text_w, 16.0),
+            9.6,
+            TextWeight::Medium,
+            TextAlign::Center,
+            p.text_secondary.with_alpha(0.8),
+        );
+    } else {
+        let fallback = match state.lyrics_status {
+            LyricsLoadStatus::Loading => "Mencari lirik sinkron dari LRCLIB…",
+            LyricsLoadStatus::NotFound => "Lirik belum tersedia di LRCLIB",
+            _ => "Menunggu lagu diputar untuk lirik otomatis…",
+        };
+        c.draw_text(
+            fallback,
+            RectF::new(text_x, shell.y + 4.0, text_w, shell.h - 8.0),
+            12.0,
+            TextWeight::Medium,
+            TextAlign::Center,
+            p.text_secondary,
+        );
+    }
 
+    let reload_r = RectF::new(shell.right() - 52.0, shell.center_y() - 10.0, 20.0, 20.0);
+    draw_colored_pill(
+        c,
+        hits,
+        reload_r,
+        "↻",
+        None,
+        p.card_bg,
+        p.accent_blue,
+        UiAction::LyricsReload,
+    );
     let close_r = RectF::new(shell.right() - 28.0, shell.center_y() - 10.0, 20.0, 20.0);
     draw_colored_pill(
         c,

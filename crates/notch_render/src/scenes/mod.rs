@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Orkestrator scene notch (GPU Dynamic Island Morph buka/tutup mulus + Hover FX global + Notif Lebar & Bloom Tepi) + Headless WARP Visual QA Suite (59 skenario x DPI 100%/150% = 118 PNG)
+// [Diubah oleh Gemini - 2026-12-13] Tambah skenario QA #61-#62 Halaman Berkas Pro (Rak Multi-File + Riwayat Copy Teks/File + Drop Tray Armed) = 62 skenario x 2 DPI (124 PNG)
 
 pub mod nook_home;
 pub mod notch_idle;
@@ -1025,6 +1025,96 @@ fn build_notch_qa_scenarios() -> Vec<(&'static str, ShellState, f32, f32)> {
     s59.hover_anim_t = 1.0;
     out.push(("59-menu-hover-glow-fx", s59, 540.0, 232.0));
 
+    // 60: Halaman Musik Mode Lirik Sinkron Pro (3 baris + badge status + kontrol offset -0.5s/+0.5s/reload)
+    let mut s60 = ShellState::new(Settings {
+        last_page: NotchPage::Music,
+        idle_lyrics_enabled: true,
+        ..Settings::default()
+    });
+    s60.set_expanded(true);
+    s60.expand_spring.snap(1.0);
+    s60.music_playing = true;
+    s60.music_show_lyrics = true;
+    s60.music_position_ms = 61_000;
+    s60.lyrics_status = notch_core::navigation::LyricsLoadStatus::Synced;
+    s60.lyrics_offset_ms = 500;
+    s60.lyrics_lines = vec![
+        notch_core::navigation::LyricLine {
+            at_ms: 42_000,
+            text: "Langit senja di balik jendela kamar".into(),
+        },
+        notch_core::navigation::LyricLine {
+            at_ms: 60_000,
+            text: "Menjaga tenang di tengah ramai kota".into(),
+        },
+        notch_core::navigation::LyricLine {
+            at_ms: 78_000,
+            text: "Menyambut malam dengan langkah ringan".into(),
+        },
+    ];
+    out.push(("60-music-synced-lyrics-pro", s60, 540.0, 232.0));
+
+    // 61: Halaman Berkas Pro — Rak Multi-File (4 berkas + pager + salin CF_HDROP) & Riwayat Copy Campuran (File + Teks)
+    let mut s61 = ShellState::new(Settings {
+        last_page: NotchPage::Files,
+        ..Settings::default()
+    });
+    s61.set_expanded(true);
+    s61.expand_spring.snap(1.0);
+    s61.shelf.items = vec![
+        notch_core::calendar_id::ShelfEntry {
+            name: "Proposal_Final_2026.pdf".into(),
+            path: "C:\\Docs\\Proposal_Final_2026.pdf".into(),
+            size_bytes: 2_450_000,
+        },
+        notch_core::calendar_id::ShelfEntry {
+            name: "Mockup_Notch_v3.png".into(),
+            path: "C:\\Docs\\Mockup_Notch_v3.png".into(),
+            size_bytes: 840_000,
+        },
+        notch_core::calendar_id::ShelfEntry {
+            name: "Catatan_Rapat.txt".into(),
+            path: "C:\\Docs\\Catatan_Rapat.txt".into(),
+            size_bytes: 4_200,
+        },
+        notch_core::calendar_id::ShelfEntry {
+            name: "Aset_Ikon.zip".into(),
+            path: "C:\\Docs\\Aset_Ikon.zip".into(),
+            size_bytes: 12_800_000,
+        },
+    ];
+    s61.clipboard.push_text("https://github.com/FenomanSKY".into());
+    s61.clipboard.push_files(vec![
+        "C:\\Docs\\Lampiran_A.pdf".into(),
+        "C:\\Docs\\Lampiran_B.png".into(),
+    ]);
+    s61.clipboard.push_text("Kirim revisi sebelum jam 17:00 WIB".into());
+    s61.clipboard.push_files(vec!["C:\\Docs\\Invoice_Des.pdf".into()]);
+    out.push(("61-page-files-multi-clip-pro", s61, 540.0, 232.0));
+
+    // 62: Halaman Berkas saat Drop Tray Armed + Kartu Kanan Tab Unduhan Live
+    let mut s62 = ShellState::new(Settings {
+        last_page: NotchPage::Files,
+        ..Settings::default()
+    });
+    s62.set_expanded(true);
+    s62.expand_spring.snap(1.0);
+    s62.drop_tray_armed = true;
+    s62.files_right_tab = 1;
+    s62.downloads = vec![
+        notch_core::navigation::DownloadStatusItem {
+            name: "Ubuntu-24.04.iso.crdownload".into(),
+            size_bytes: 1_840_000_000,
+            active: true,
+        },
+        notch_core::navigation::DownloadStatusItem {
+            name: "Installer-SDK.msi".into(),
+            size_bytes: 94_000_000,
+            active: false,
+        },
+    ];
+    out.push(("62-page-files-drop-armed", s62, 540.0, 232.0));
+
     out
 }
 
@@ -1036,7 +1126,7 @@ mod tests {
     fn headless_warp_renders_all_14_scenarios_with_zero_overlap_and_clean_alpha() {
         let dir = std::env::temp_dir().join("macbook_notch_v2_warp_qa");
         let reports = render_all_qa_snapshots(&dir).expect("WARP QA snapshot suite");
-        assert_eq!(reports.len(), 118, "59 scenarios x 2 DPI (100% & 150%)");
+        assert_eq!(reports.len(), 124, "62 scenarios x 2 DPI (100% & 150%)");
 
         for rep in &reports {
             assert!(

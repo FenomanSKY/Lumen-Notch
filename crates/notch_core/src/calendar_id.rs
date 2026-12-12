@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-09] Kalender Libur Nasional Indonesia 2026-2027, Parser .ics RFC 5545 Lokal, Rak File, & Riwayat Clipboard Aman
+// [Diubah oleh Gemini - 2026-12-13] Kalender Libur Nasional ID, Parser .ics, Rak File (hapus satuan/multi-push), & Riwayat Clipboard Teks + File (CF_HDROP) Aman
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -132,33 +132,159 @@ impl FileShelf {
         true
     }
 
+    pub fn push_paths<P: AsRef<Path>>(&mut self, paths: &[P]) -> usize {
+        let mut added = 0usize;
+        for p in paths.iter().rev() {
+            if self.push_path(p.as_ref()) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn remove(&mut self, idx: usize) -> Option<ShelfEntry> {
+        if idx < self.items.len() {
+            Some(self.items.remove(idx))
+        } else {
+            None
+        }
+    }
+
+    pub fn all_paths(&self) -> Vec<PathBuf> {
+        self.items.iter().map(|i| PathBuf::from(&i.path)).collect()
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }
 }
 
-/// Riwayat clipboard teks in-memory (tidak ditulis ke disk demi privasi).
+/// Satu entri riwayat clipboard: dapat berupa teks polos atau daftar berkas (`CF_HDROP`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardItem {
+    Text(String),
+    Files(Vec<String>),
+}
+
+impl ClipboardItem {
+    pub fn is_files(&self) -> bool {
+        matches!(self, Self::Files(_))
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Files(_) => None,
+        }
+    }
+
+    pub fn as_files(&self) -> Option<&[String]> {
+        match self {
+            Self::Files(v) => Some(v.as_slice()),
+            Self::Text(_) => None,
+        }
+    }
+
+    /// Ringkasan 1 baris yang bersih untuk tampilan UI (nama berkas / cuplikan teks).
+    pub fn display_summary(&self) -> String {
+        match self {
+            Self::Text(s) => s
+                .replace(['\r', '\n', '\t'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            Self::Files(paths) => {
+                let first_name = paths
+                    .first()
+                    .and_then(|p| Path::new(p).file_name())
+                    .and_then(|n| n.to_str())
+                    .or_else(|| paths.first().map(String::as_str))
+                    .unwrap_or("Berkas");
+                if paths.len() <= 1 {
+                    first_name.to_string()
+                } else {
+                    format!("{first_name} (+{})", paths.len() - 1)
+                }
+            }
+        }
+    }
+}
+
+/// Riwayat clipboard teks & berkas in-memory (tidak ditulis ke disk demi privasi).
 #[derive(Debug, Clone, Default)]
 pub struct ClipboardVault {
-    pub entries: Vec<String>,
+    pub entries: Vec<ClipboardItem>,
 }
 
 impl ClipboardVault {
-    pub const MAX_ENTRIES: usize = 12;
+    pub const MAX_ENTRIES: usize = 16;
 
     pub fn push(&mut self, text: String) -> bool {
+        self.push_text(text)
+    }
+
+    pub fn push_text(&mut self, text: String) -> bool {
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.len() > 8_192 {
+        if trimmed.is_empty() || trimmed.len() > 16_384 {
             return false;
         }
         let owned = trimmed.to_string();
-        if self.entries.first().map(|s| s.as_str()) == Some(owned.as_str()) {
+        if self.entries.first().and_then(ClipboardItem::as_text) == Some(owned.as_str()) {
             return false;
         }
-        self.entries.retain(|s| s != &owned);
-        self.entries.insert(0, owned);
+        self.entries.retain(|e| e.as_text() != Some(owned.as_str()));
+        self.entries.insert(0, ClipboardItem::Text(owned));
         self.entries.truncate(Self::MAX_ENTRIES);
         true
+    }
+
+    pub fn push_files(&mut self, paths: Vec<String>) -> bool {
+        let mut clean: Vec<String> = Vec::new();
+        for p in paths {
+            let t = p.trim();
+            if !t.is_empty() && !clean.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                clean.push(t.to_string());
+            }
+        }
+        if clean.is_empty() {
+            return false;
+        }
+        let same_list = |a: &[String], b: &[String]| -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| x.eq_ignore_ascii_case(y))
+        };
+        if self
+            .entries
+            .first()
+            .and_then(ClipboardItem::as_files)
+            .is_some_and(|first| same_list(first, &clean))
+        {
+            return false;
+        }
+        self.entries
+            .retain(|e| !e.as_files().is_some_and(|ex| same_list(ex, &clean)));
+        self.entries.insert(0, ClipboardItem::Files(clean));
+        self.entries.truncate(Self::MAX_ENTRIES);
+        true
+    }
+
+    pub fn remove(&mut self, idx: usize) -> bool {
+        if idx < self.entries.len() {
+            self.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn first_text(&self) -> Option<&str> {
+        self.entries.iter().find_map(ClipboardItem::as_text)
+    }
+
+    pub fn first_files(&self) -> Option<&[String]> {
+        self.entries.iter().find_map(ClipboardItem::as_files)
     }
 
     pub fn clear(&mut self) {
@@ -329,7 +455,46 @@ mod tests {
         assert!(v.push("Halo dunia".to_string()));
         assert!(!v.push("Halo dunia".to_string()));
         assert!(v.push("Item kedua".to_string()));
-        assert_eq!(v.entries, vec!["Item kedua", "Halo dunia"]);
+        assert_eq!(v.first_text(), Some("Item kedua"));
+    }
+
+    #[test]
+    fn clipboard_vault_stores_files_and_text_with_item_removal() {
+        let mut v = ClipboardVault::default();
+        assert!(v.push_text("Catatan penting".to_string()));
+        assert!(v.push_files(vec![
+            "C:\\Docs\\laporan.pdf".to_string(),
+            "C:\\Docs\\gambar.png".to_string(),
+        ]));
+        // Entri teratas adalah file, namun first_text() tetap mengembalikan teks terakhir
+        assert_eq!(v.entries.len(), 2);
+        assert!(v.entries[0].is_files());
+        assert_eq!(v.first_text(), Some("Catatan penting"));
+        assert_eq!(
+            v.first_files(),
+            Some(&["C:\\Docs\\laporan.pdf".to_string(), "C:\\Docs\\gambar.png".to_string()][..])
+        );
+        // Dedupe file case-insensitive
+        assert!(!v.push_files(vec![
+            "c:\\docs\\LAPORAN.PDF".to_string(),
+            "c:\\docs\\GAMBAR.PNG".to_string(),
+        ]));
+        // Hapus satuan
+        assert!(v.remove(0));
+        assert_eq!(v.entries.len(), 1);
+        assert!(!v.entries[0].is_files());
+    }
+
+    #[test]
+    fn shelf_supports_single_item_removal() {
+        let mut shelf = FileShelf::default();
+        shelf.push_path(Path::new("C:\\tmp\\satu.pdf"));
+        shelf.push_path(Path::new("C:\\tmp\\dua.png"));
+        assert_eq!(shelf.items.len(), 2);
+        let removed = shelf.remove(0).expect("harus bisa hapus item teratas");
+        assert_eq!(removed.name, "dua.png");
+        assert_eq!(shelf.items.len(), 1);
+        assert_eq!(shelf.items[0].name, "satu.pdf");
     }
 
     #[test]

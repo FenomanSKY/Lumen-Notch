@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-12] Notifikasi Windows WPN nyata + Animasi Idle Aya Notch (IntroHello, CenterEyes+Hai!, Tactile Squish/Bounce, PeriodicPeek) + Fitur Pro (Live Lyrics Ticker, Color Pro, Task Focus, Inline Prompter)
+// [Diubah oleh Gemini - 2026-12-13] Lirik otomatis real-time + Aksi & state Rak File multi-item (salin file, hapus satuan, +Clip, pagination) & Riwayat Clipboard Teks+File
 
 use crate::aya_idle::{
     AmbientCenterEyesState, IntroHelloState, LyricSlideState, PeriodicPeekState,
@@ -42,7 +42,7 @@ use crate::wellness::WellnessState;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, Timelike};
 
 /// Satu baris lirik tersinkronisasi (LRCLIB).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LyricLine {
     pub at_ms: u64,
     pub text: String,
@@ -273,10 +273,20 @@ pub enum UiAction {
     PlayTestTone,
     CycleTonePreset,
     ShelfOpen(usize),
+    ShelfCopyFile(usize),
+    ShelfCopyAll,
+    ShelfRemove(usize),
+    ShelfAddFromClipboard,
+    ShelfPageDelta(i8),
     ShelfCompressZip,
     ShelfConvertFirst,
     ShelfClear,
+    ToggleFilesRightTab,
     ClipboardCopy(usize),
+    ClipboardRemove(usize),
+    ClipboardSendToShelf(usize),
+    ClipboardPageDelta(i8),
+    ClipboardRefreshNow,
     ClipboardClear,
     // --- Catatan, To-Do & Sticky Note ---
     NoteAddFromClipboard,
@@ -402,11 +412,24 @@ pub enum UiAction {
     PreviewIntroHello,
     PreviewCenterEyesHai,
     ToggleIdleLyrics,
+    LyricsOffsetDelta(i32),
+    LyricsReload,
     StartTaskFocus(usize),
     SelectRecentColor(usize),
     ToggleInlinePrompter,
     PrompterReset,
     QuitApp,
+}
+
+/// Status sinkronisasi lirik lagu otomatis (LRCLIB + cache lokal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LyricsLoadStatus {
+    #[default]
+    Idle,
+    Loading,
+    Synced,
+    Plain,
+    NotFound,
 }
 
 /// Satu entri perintah di dalam Command Palette (`Ctrl+K`).
@@ -495,6 +518,9 @@ pub struct ShellState {
     pub music_show_lyrics: bool,
     pub music_dismissed_key: Option<String>,
     pub lyrics_lines: Vec<LyricLine>,
+    pub lyrics_status: LyricsLoadStatus,
+    pub lyrics_offset_ms: i32,
+    pub lyrics_song_key: String,
     pub floating_lyrics_open: bool,
     pub master_volume_pct: u8,
     pub brightness_pct: u8,
@@ -515,6 +541,9 @@ pub struct ShellState {
     pub standby_open: bool,
     pub system_sub_tab: usize,
     pub files_sub_tab: usize,
+    pub files_right_tab: usize,
+    pub shelf_page: usize,
+    pub clipboard_page: usize,
     pub agenda_sub_tab: usize,
     // --- Flagship v2.1 ---
     pub inline_input: Option<InlineInputState>,
@@ -688,6 +717,9 @@ impl ShellState {
                 LyricLine { at_ms: 0, text: "Langit senja di balik jendela...".to_string() },
                 LyricLine { at_ms: 60_000, text: "Menjaga tenang di tengah ramai kota".to_string() },
             ],
+            lyrics_status: LyricsLoadStatus::Synced,
+            lyrics_offset_ms: 0,
+            lyrics_song_key: "Lofi Coding Session|Antigravity Radio".to_string(),
             floating_lyrics_open: false,
             master_volume_pct: 72,
             brightness_pct: 80,
@@ -719,6 +751,9 @@ impl ShellState {
             standby_open: false,
             system_sub_tab: 0,
             files_sub_tab: 0,
+            files_right_tab: 0,
+            shelf_page: 0,
+            clipboard_page: 0,
             agenda_sub_tab: 0,
             inline_input: None,
             launchpad_open: false,
@@ -900,6 +935,9 @@ impl ShellState {
             music_show_lyrics: false,
             music_dismissed_key: None,
             lyrics_lines: Vec::new(),
+            lyrics_status: LyricsLoadStatus::Idle,
+            lyrics_offset_ms: 0,
+            lyrics_song_key: String::new(),
             floating_lyrics_open: false,
             master_volume_pct: 70,
             brightness_pct: 80,
@@ -919,6 +957,9 @@ impl ShellState {
             standby_open: false,
             system_sub_tab: 0,
             files_sub_tab: 0,
+            files_right_tab: 0,
+            shelf_page: 0,
+            clipboard_page: 0,
             agenda_sub_tab: 0,
             inline_input: None,
             launchpad_open: false,
@@ -1685,12 +1726,70 @@ impl ShellState {
                 self.status_toast = Some(format!("Nada: {}", self.settings.tone_preset.label_id()));
                 true
             }
+            UiAction::ShelfRemove(idx) => {
+                if let Some(removed) = self.shelf.remove(idx) {
+                    let max_page = self.shelf.items.len().saturating_sub(1) / 3;
+                    self.shelf_page = self.shelf_page.min(max_page);
+                    self.status_toast = Some(format!("Dihapus dari Rak: {}", removed.name));
+                }
+                false
+            }
+            UiAction::ShelfPageDelta(delta) => {
+                let max_page = self.shelf.items.len().saturating_sub(1) / 3;
+                if delta < 0 {
+                    self.shelf_page = self.shelf_page.saturating_sub(1);
+                } else if delta > 0 {
+                    self.shelf_page = (self.shelf_page + 1).min(max_page);
+                }
+                false
+            }
             UiAction::ShelfClear => {
                 self.shelf.clear();
+                self.shelf_page = 0;
+                self.status_toast = Some("Rak File dikosongkan".to_string());
+                false
+            }
+            UiAction::ToggleFilesRightTab => {
+                self.files_right_tab = if self.files_right_tab == 0 { 1 } else { 0 };
+                false
+            }
+            UiAction::ClipboardRemove(idx) => {
+                if self.clipboard.remove(idx) {
+                    let max_page = self.clipboard.entries.len().saturating_sub(1) / 3;
+                    self.clipboard_page = self.clipboard_page.min(max_page);
+                }
+                false
+            }
+            UiAction::ClipboardSendToShelf(idx) => {
+                let paths_opt = self
+                    .clipboard
+                    .entries
+                    .get(idx)
+                    .and_then(|e| e.as_files())
+                    .map(|v| v.to_vec());
+                if let Some(paths) = paths_opt {
+                    let added = self.shelf.push_paths(&paths);
+                    self.shelf_page = 0;
+                    if added > 0 {
+                        self.status_toast =
+                            Some(format!("{added} berkas dititipkan ke Rak File"));
+                    }
+                }
+                false
+            }
+            UiAction::ClipboardPageDelta(delta) => {
+                let max_page = self.clipboard.entries.len().saturating_sub(1) / 3;
+                if delta < 0 {
+                    self.clipboard_page = self.clipboard_page.saturating_sub(1);
+                } else if delta > 0 {
+                    self.clipboard_page = (self.clipboard_page + 1).min(max_page);
+                }
                 false
             }
             UiAction::ClipboardClear => {
                 self.clipboard.clear();
+                self.clipboard_page = 0;
+                self.status_toast = Some("Riwayat clipboard dibersihkan".to_string());
                 false
             }
             UiAction::NoteToggleTask(idx) => {
@@ -2345,6 +2444,31 @@ impl ShellState {
                 }
                 true
             }
+            UiAction::LyricsOffsetDelta(delta) => {
+                self.lyrics_offset_ms = (self.lyrics_offset_ms + delta).clamp(-10_000, 10_000);
+                let sec = self.lyrics_offset_ms as f32 / 1000.0;
+                self.status_toast = Some(if self.lyrics_offset_ms == 0 {
+                    "Sinkron lirik: 0.0s (default)".to_string()
+                } else {
+                    format!("Sinkron lirik: {sec:+.1}s")
+                });
+                if let Some(line) = self.current_lyric_line().map(str::to_string) {
+                    self.lyric_slide.sync_line(&line);
+                }
+                false
+            }
+            UiAction::LyricsReload => {
+                self.lyrics_lines.clear();
+                self.lyric_slide.last_line.clear();
+                self.lyric_slide.slide_t = 1.0;
+                self.lyrics_status = if self.has_active_media() {
+                    LyricsLoadStatus::Loading
+                } else {
+                    LyricsLoadStatus::Idle
+                };
+                self.status_toast = Some("Memuat ulang lirik...".to_string());
+                false
+            }
             UiAction::StartTaskFocus(idx) => {
                 let task_title = self
                     .notes
@@ -2405,9 +2529,13 @@ impl ShellState {
             | UiAction::GuardInstallHostsHelper
             | UiAction::PlayTestTone
             | UiAction::ShelfOpen(_)
+            | UiAction::ShelfCopyFile(_)
+            | UiAction::ShelfCopyAll
+            | UiAction::ShelfAddFromClipboard
             | UiAction::ShelfCompressZip
             | UiAction::ShelfConvertFirst
             | UiAction::ClipboardCopy(_)
+            | UiAction::ClipboardRefreshNow
             | UiAction::NoteAddFromClipboard
             | UiAction::ToolScreenSnipOcr
             | UiAction::ToolColorPicker
@@ -2429,35 +2557,106 @@ impl ShellState {
         }
     }
 
-    /// Mengembalikan baris lirik yang cocok dengan posisi lagu saat ini.
+    /// Apakah ada sesi media nyata yang sedang aktif (sedang diputar maupun di-pause).
+    pub fn has_active_media(&self) -> bool {
+        self.music_playing
+            || (!self.music_title.trim().is_empty() && self.music_title != "Tidak ada media aktif")
+    }
+
+    /// Kunci unik lagu aktif (`judul|artis`) untuk memvalidasi hasil lirik asinkron.
+    pub fn current_song_key(&self) -> String {
+        format!("{}|{}", self.music_title.trim(), self.music_artist.trim())
+    }
+
+    /// Membersihkan lirik lama saat judul/artis lagu berganti agar tidak menempel ke lagu baru.
+    pub fn clear_lyrics_for_new_song(&mut self) {
+        self.lyrics_lines.clear();
+        self.lyrics_offset_ms = 0;
+        self.lyric_slide.last_line.clear();
+        self.lyric_slide.slide_t = 1.0;
+        self.lyrics_song_key = self.current_song_key();
+        self.lyrics_status = if self.has_active_media() {
+            LyricsLoadStatus::Loading
+        } else {
+            LyricsLoadStatus::Idle
+        };
+    }
+
+    /// Posisi efektif pemutaran lirik (ms): posisi lagu + offset sinkron manual + 220 ms lead animasi slide.
+    pub fn effective_lyric_pos_ms(&self) -> u64 {
+        ((self.music_position_ms as i64) + i64::from(self.lyrics_offset_ms) + 220).max(0) as u64
+    }
+
+    /// Mengembalikan baris lirik yang cocok dengan posisi lagu saat ini (tanpa bocor saat masa intro panjang).
     pub fn current_lyric_line(&self) -> Option<&str> {
-        if self.lyrics_lines.is_empty() {
+        let first = self.lyrics_lines.first()?;
+        let pos = self.effective_lyric_pos_ms();
+        if pos.saturating_add(450) < first.at_ms {
             return None;
         }
-        let pos = self.music_position_ms;
         self.lyrics_lines
             .iter()
             .rev()
             .find(|l| l.at_ms <= pos)
-            .or_else(|| self.lyrics_lines.first())
+            .or(Some(first))
             .map(|l| l.text.as_str())
     }
 
     /// Mengembalikan jendela 3 baris lirik `(sebelumnya, aktif, berikutnya)` untuk tampilan Inline Synchronized Lyrics ala Aya Notch Pro.
     pub fn current_lyric_window(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
-        if self.lyrics_lines.is_empty() {
+        let Some(first) = self.lyrics_lines.first() else {
             return (None, None, None);
+        };
+        let pos = self.effective_lyric_pos_ms();
+        if pos.saturating_add(450) < first.at_ms {
+            return (None, None, Some(first.text.as_str()));
         }
-        let pos = self.music_position_ms;
         let idx = self
             .lyrics_lines
             .iter()
             .rposition(|l| l.at_ms <= pos)
             .unwrap_or(0);
-        let prev = idx.checked_sub(1).and_then(|i| self.lyrics_lines.get(i)).map(|l| l.text.as_str());
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| self.lyrics_lines.get(i))
+            .map(|l| l.text.as_str());
         let cur = self.lyrics_lines.get(idx).map(|l| l.text.as_str());
         let next = self.lyrics_lines.get(idx + 1).map(|l| l.text.as_str());
         (prev, cur, next)
+    }
+
+    /// Memajukan jam lagu lokal di antara poll GSMTC (hemat daya: mengembalikan `true` hanya saat baris lirik atau detik tampilan berubah).
+    pub fn advance_music_clock(&mut self, dt_ms: u32) -> bool {
+        if !self.music_playing || dt_ms == 0 {
+            return false;
+        }
+        let prev_sec = self.music_position_ms / 1000;
+        let next_pos = self.music_position_ms.saturating_add(u64::from(dt_ms));
+        self.music_position_ms = if self.music_duration_ms > 0 {
+            next_pos.min(self.music_duration_ms)
+        } else {
+            next_pos
+        };
+        if self.music_duration_ms > 0 {
+            self.music_progress =
+                (self.music_position_ms as f32 / self.music_duration_ms as f32).clamp(0.0, 1.0);
+        }
+        let line_changed = match self.current_lyric_line().map(str::to_string) {
+            Some(line) => self.lyric_slide.sync_line(&line),
+            None => {
+                if !self.lyric_slide.last_line.is_empty() {
+                    self.lyric_slide.last_line.clear();
+                    self.lyric_slide.slide_t = 1.0;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        let music_page_sec_changed = self.expanded
+            && self.active_page == NotchPage::Music
+            && (self.music_position_ms / 1000 != prev_sec);
+        line_changed || music_page_sec_changed
     }
 
     /// Maju satu frame animasi; mengembalikan `true` jika perlu frame berikutnya (0% CPU saat `false`).
@@ -2637,6 +2836,18 @@ impl ShellState {
             title: "Teleprompter Kamera".to_string(),
             subtitle: "Buka/tutup teks gulir di bawah kamera".to_string(),
             action: UiAction::ToolTogglePrompter,
+            shortcut: "",
+        });
+        items.push(PaletteCommand {
+            title: "Rak File · Salin Semua Berkas".to_string(),
+            subtitle: format!("Salin {} berkas di Rak siap Ctrl+V", self.shelf.items.len()),
+            action: UiAction::ShelfCopyAll,
+            shortcut: "",
+        });
+        items.push(PaletteCommand {
+            title: "Rak File · Titip dari Clipboard".to_string(),
+            subtitle: "Ambil file yang baru disalin di Explorer ke Rak".to_string(),
+            action: UiAction::ShelfAddFromClipboard,
             shortcut: "",
         });
         items.push(PaletteCommand {
@@ -3293,5 +3504,79 @@ mod tests {
         assert_eq!(st.settings.notif_edge_bloom_intensity, 100);
         assert!(st.dispatch(UiAction::ToggleNotifEdgeBloom));
         assert!(!st.settings.notif_edge_bloom_enabled);
+    }
+
+    #[test]
+    fn lyrics_clock_advances_smoothly_hides_early_intro_and_respects_offset() {
+        let mut st = ShellState::new(Settings::default());
+        st.music_playing = true;
+        st.music_title = "Hati-Hati di Jalan".into();
+        st.music_artist = "Tulus".into();
+        st.music_duration_ms = 242_000;
+        st.music_position_ms = 2_000;
+        st.lyrics_lines = vec![
+            LyricLine { at_ms: 15_000, text: "Perjalanan membawamu".into() },
+            LyricLine { at_ms: 19_500, text: "Bertemu denganku".into() },
+            LyricLine { at_ms: 24_000, text: "Ku bertemu kamu".into() },
+        ];
+        st.lyrics_status = LyricsLoadStatus::Synced;
+        st.lyric_slide.last_line.clear();
+        st.lyric_slide.slide_t = 1.0;
+
+        // Di masa intro 00:02 (13s sebelum baris 1): tidak boleh bocor baris 1 di idle ticker!
+        assert_eq!(st.current_lyric_line(), None);
+        assert_eq!(
+            st.current_lyric_window(),
+            (None, None, Some("Perjalanan membawamu"))
+        );
+
+        // Jam lagu lokal maju mulus saat musik bermain -> begitu masuk jendela baris 1, memicu slide!
+        assert!(!st.advance_music_clock(5_000)); // 7_000 ms (masih intro)
+        assert!(st.advance_music_clock(7_600)); // 14_600 ms -> effective 14_820 ms (+450 >= 15_000)
+        assert_eq!(st.current_lyric_line(), Some("Perjalanan membawamu"));
+        assert_eq!(st.lyric_slide.slide_t, 0.0);
+
+        // Maju ke 19_100 ms -> effective 19_320 ms (masih baris 1), lalu offset +500 ms lompat ke baris 2!
+        st.music_position_ms = 19_100;
+        assert_eq!(st.current_lyric_line(), Some("Perjalanan membawamu"));
+        st.dispatch(UiAction::LyricsOffsetDelta(500));
+        assert_eq!(st.lyrics_offset_ms, 500);
+        assert_eq!(st.current_lyric_line(), Some("Bertemu denganku"));
+
+        // Ganti lagu -> lirik lama & offset wajib bersih seketika
+        st.music_title = "Monokrom".into();
+        st.clear_lyrics_for_new_song();
+        assert!(st.lyrics_lines.is_empty());
+        assert_eq!(st.lyrics_offset_ms, 0);
+        assert_eq!(st.lyrics_status, LyricsLoadStatus::Loading);
+        assert_eq!(st.lyrics_song_key, "Monokrom|Tulus");
+    }
+
+    #[test]
+    fn shelf_and_clipboard_dispatch_supports_multi_item_pagination_and_transfer() {
+        let mut st = ShellState::new(Settings::default());
+        for i in 0..5 {
+            st.shelf
+                .push_path(std::path::Path::new(&format!("C:\\tmp\\doc_{i}.pdf")));
+        }
+        assert_eq!(st.shelf.items.len(), 5);
+        assert_eq!(st.shelf_page, 0);
+        st.dispatch(UiAction::ShelfPageDelta(1));
+        assert_eq!(st.shelf_page, 1);
+        // Hapus item terakhir hingga hanya tersisa 3 -> shelf_page wajib jepit balik ke 0!
+        st.dispatch(UiAction::ShelfRemove(4));
+        st.dispatch(UiAction::ShelfRemove(3));
+        assert_eq!(st.shelf.items.len(), 3);
+        assert_eq!(st.shelf_page, 0);
+
+        // Kirim file dari Riwayat Clipboard ke Rak File
+        st.clipboard.push_files(vec!["C:\\tmp\\baru.png".into()]);
+        st.dispatch(UiAction::ClipboardSendToShelf(0));
+        assert_eq!(st.shelf.items[0].name, "baru.png");
+
+        // Toggle kartu kanan halaman Berkas (Riwayat Copy <-> Unduhan Live)
+        assert_eq!(st.files_right_tab, 0);
+        st.dispatch(UiAction::ToggleFilesRightTab);
+        assert_eq!(st.files_right_tab, 1);
     }
 }
