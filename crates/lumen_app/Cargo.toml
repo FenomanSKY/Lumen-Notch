@@ -1,0 +1,48 @@
+# [Diubah oleh Gemini - 2026-12-13] Entry point tunggal 1-proses Lumen Notch (Open-Source Edition)
+[package]
+name = "lumen_app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "lumen_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lumen-notch"
+path = "src/bin/lumen_notch.rs"
+
+[dependencies]
+lumen_core = { path = "../lumen_core" }
+lumen_render = { path = "../lumen_render" }
+lumen_sensors = { path = "../lumen_sensors" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

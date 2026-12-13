@@ -1,0 +1,11 @@
+# [Diubah oleh Gemini - 2026-12-13] Crate logika murni non-GUI untuk Lumen & Lumen Notch (OSS Core)
+[package]
+name = "lumen_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
