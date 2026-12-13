@@ -1,9 +1,12 @@
-// [Diubah oleh Gemini - 2026-12-09] Helper elevated macbook-notch-guard.exe untuk apply/remove/install/uninstall hosts Windows & Scheduled Task (UAC 1x)
+// [Diubah oleh Gemini - 2026-12-13] Helper macbook-notch-guard.exe: hosts/Scheduled Task + Kernel Banner Watchdog anti-force-stop (0% CPU)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use notch_core::guard::{
     apply_hosts_file_atomic, default_domains, validate_domain, write_atomic, GuardDoc,
     DEFAULT_HOSTS_PATH, HELPER_EXE_NAME, HELPER_INSTALL_DIR, SCHEDULED_TASK_NAME,
+};
+use notch_sensors::banner_win::{
+    restore_banners_from_journal, run_banner_watchdog, BannerSuppressor,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -181,6 +184,33 @@ fn run_action(action: &str, config_path: &Path, hosts_path: &Path) -> Result<usi
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let action = args.get(1).map(String::as_str).unwrap_or("apply");
+
+    // Mode Kernel Watchdog ringan (0% CPU): menunggu PID induk mati lalu langsung pulihkan banner notifikasi Windows
+    if action == "banner-watchdog" || action == "restore-banners" {
+        let mut parent_pid: u32 = 0;
+        let mut journal_path = BannerSuppressor::default_path();
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--pid" if i + 1 < args.len() => {
+                    parent_pid = args[i + 1].parse().unwrap_or(0);
+                    i += 2;
+                }
+                "--journal" if i + 1 < args.len() => {
+                    journal_path = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if action == "banner-watchdog" {
+            let _ = run_banner_watchdog(parent_pid, &journal_path);
+        } else {
+            let _ = restore_banners_from_journal(&journal_path);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let mut config_path = GuardDoc::default_path();
     let mut hosts_path = PathBuf::from(DEFAULT_HOSTS_PATH);
     let mut status_path: Option<PathBuf> = None;

@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-08] Titik masuk MacBook Notch v2 (Pure Native Rust: CLI QA, Probe, Single-Instance, & Win32 Loop)
+// [Diubah oleh Gemini - 2026-12-13] Desktop-scoped InstanceMutex, aktivasi ulang instance saat relaunch, & mode CLI --banner-watchdog / --restore-banners
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod hotkeys;
@@ -9,16 +9,65 @@ mod win32;
 use notch_core::settings::Settings;
 use notch_render::device::GraphicsDevice;
 use notch_render::scenes::render_all_qa_snapshots;
+use notch_sensors::banner_win::{
+    restore_banners_from_journal, run_banner_watchdog, BannerSuppressor,
+};
 use std::path::PathBuf;
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+
+/// Menghasilkan nama mutex tunggal per desktop Win32 sehingga proses di desktop terisolasi
+/// TIDAK PERNAH memblokir peluncuran MacBook Notch di desktop utama pengguna (`Default`).
+fn desktop_scoped_mutex_name(desktop_name: &str) -> String {
+    let clean: String = desktop_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "Local\\MacBookNotch.V2.Default".to_string()
+    } else {
+        format!("Local\\MacBookNotch.V2.{clean}")
+    }
+}
+
+fn current_desktop_name() -> String {
+    unsafe {
+        let Ok(hdesk) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return "Default".to_string();
+        };
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        if GetUserObjectInformationW(
+            HANDLE(hdesk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            Some(&mut needed),
+        )
+        .is_ok()
+        {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            if !name.trim().is_empty() {
+                return name;
+            }
+        }
+        "Default".to_string()
+    }
+}
 
 struct InstanceMutex(HANDLE);
 
 impl InstanceMutex {
     fn acquire() -> Option<Self> {
-        let handle = unsafe { CreateMutexW(None, false, w!("Local\\MacBookNotch.V2")).ok()? };
+        let name = desktop_scoped_mutex_name(&current_desktop_name());
+        let hname = HSTRING::from(&name);
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(hname.as_ptr())).ok()? };
         let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
         if already {
             unsafe {
@@ -43,6 +92,8 @@ impl Drop for InstanceMutex {
 
 fn install_crash_logger() {
     std::panic::set_hook(Box::new(|info| {
+        // Pulihkan banner notifikasi Windows seketika bila terjadi panic!
+        let _ = notch_sensors::banner_win::restore_default_banners_now();
         let log_path = Settings::default_config_path()
             .parent()
             .map(|p| p.join("crash.log"))
@@ -64,8 +115,29 @@ fn install_crash_logger() {
 }
 
 fn main() {
-    install_crash_logger();
     let args: Vec<String> = std::env::args().collect();
+
+    // Mode Kernel Watchdog fallback (0% CPU): menunggu PID induk mati lalu pulihkan banner notifikasi Windows
+    if let Some(pos) = args.iter().position(|a| a == "--banner-watchdog") {
+        let pid = args
+            .get(pos + 1)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let journal = args
+            .get(pos + 2)
+            .map(PathBuf::from)
+            .unwrap_or_else(BannerSuppressor::default_path);
+        let _ = run_banner_watchdog(pid, &journal);
+        return;
+    }
+
+    // Mode Pemulihan Darurat Banner Notifikasi Windows secara manual
+    if args.iter().any(|a| a == "--restore-banners") {
+        let _ = restore_banners_from_journal(&BannerSuppressor::default_path());
+        return;
+    }
+
+    install_crash_logger();
 
     // Mode Headless Visual QA: --render-snapshots <dir>
     if let Some(pos) = args.iter().position(|a| a == "--render-snapshots") {
@@ -138,11 +210,37 @@ fn main() {
     let open_settings = args.iter().any(|a| a == "--settings");
     let _guard = match InstanceMutex::acquire() {
         Some(g) => g,
-        None => return,
+        None => {
+            // Aplikasi sudah berjalan di desktop aktif -> bangunkan & buka panel Notch di depan mata pengguna!
+            let _ = win32::activate_existing_instance(open_settings);
+            return;
+        }
     };
 
     if let Err(err) = win32::run_app(open_settings) {
+        let _ = notch_sensors::banner_win::restore_default_banners_now();
         eprintln!("MacBook Notch runtime error: {err:?}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_scoped_mutex_name_isolates_different_desktops_and_sanitizes() {
+        assert_eq!(
+            desktop_scoped_mutex_name("Default"),
+            "Local\\MacBookNotch.V2.Default"
+        );
+        assert_ne!(
+            desktop_scoped_mutex_name("Default"),
+            desktop_scoped_mutex_name("Sandbox_Desk_1")
+        );
+        assert_eq!(
+            desktop_scoped_mutex_name("  /\\:*? "),
+            "Local\\MacBookNotch.V2.Default"
+        );
     }
 }

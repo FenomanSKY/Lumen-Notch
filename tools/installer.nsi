@@ -37,11 +37,15 @@ SetCompressor /SOLID lzma
 
 Section "MacBook Notch (Utama)" SecMain
   SectionIn RO
-  ; Hentikan proses lama jika masih aktif sebelum menimpa biner
+  ; Hentikan proses lama & watchdog banner jika masih aktif sebelum menimpa biner
   nsExec::ExecToStack 'taskkill /F /IM macbook-notch.exe'
   Pop $0
   Pop $1
-  Sleep 350
+  Sleep 450
+  nsExec::ExecToStack 'taskkill /F /IM macbook-notch-guard.exe'
+  Pop $0
+  Pop $1
+  Sleep 200
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\macbook-notch.exe"
@@ -72,7 +76,15 @@ Section "Uninstall"
   nsExec::ExecToStack 'taskkill /F /IM macbook-notch.exe'
   Pop $0
   Pop $1
-  Sleep 350
+  Sleep 450
+  ; Pastikan banner notifikasi Windows dipulihkan sebelum menghapus biner
+  nsExec::ExecToStack '"$INSTDIR\macbook-notch-guard.exe" restore-banners'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM macbook-notch-guard.exe'
+  Pop $0
+  Pop $1
+  Sleep 200
 
   Delete "$INSTDIR\macbook-notch.exe"
   Delete "$INSTDIR\macbook-notch-guard.exe"

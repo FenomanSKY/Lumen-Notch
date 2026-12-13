@@ -1,4 +1,4 @@
-// [Diubah oleh Gemini - 2026-12-13] Lirik Otomatis Real-Time + Titip File Pro (OLE Drag-Out, Copy File CF_HDROP, Drop Teks, +Clip, & Clipboard Anti-Miss)
+// [Diubah oleh Gemini - 2026-12-13] Fix Bug Notif Windows (sinkron + WM_ENDSESSION + Kernel Watchdog) & Fix Gagal Buka Notch (aktivasi relaunch + klik kiri Tray)
 
 use crate::hotkeys::{HotkeyGuard, HK_HIDE_TO_LINE, HK_PALETTE, HK_SETTINGS};
 use crate::pro_windows::{register_pro_classes, ProWindows};
@@ -31,6 +31,7 @@ use notch_render::scenes::{render_notch_frame, NotchHitArea};
 use notch_render::surface::LiveSurface;
 use notch_render::vsync::{VsyncPacer, WM_APP_VSYNC_TICK};
 use notch_render::widgets::HitMap;
+use notch_sensors::banner_win::restore_default_banners_now;
 use notch_sensors::clipboard_win::{read_clipboard_text_now, ClipboardContent};
 use notch_sensors::desktop_pro_win::{
     activate_dock_item, close_hwnd, is_start_with_windows_enabled, launch_path, lock_workstation,
@@ -93,16 +94,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, MSGFLT_ALLOW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_NCPAINT, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -139,6 +141,45 @@ const RI_MOUSE_WHEEL_FLAG: u16 = 0x0400;
 const CLASS_MAIN: PCWSTR = w!("MacBookNotchV2Main");
 const CLASS_SETTINGS: PCWSTR = w!("MacBookNotchV2Settings");
 const CLASS_PALETTE: PCWSTR = w!("MacBookNotchV2Palette");
+const ACTIVATE_EXISTING_MSG_NAME: PCWSTR = w!("MacBookNotch.V2.ActivateExisting");
+
+/// Mengirim sinyal ke instance MacBook Notch yang sudah berjalan di desktop aktif agar
+/// langsung bangun dari mode sembunyi/idle dan memekarkan panel Notch di layar pengguna.
+pub fn activate_existing_instance(open_settings: bool) -> bool {
+    let msg = unsafe { RegisterWindowMessageW(ACTIVATE_EXISTING_MSG_NAME) };
+    if msg == 0 {
+        return false;
+    }
+    let Ok(existing) = (unsafe { FindWindowW(CLASS_MAIN, PCWSTR::null()) }) else {
+        return false;
+    };
+    if existing.0.is_null() {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(existing),
+            msg,
+            WPARAM(usize::from(open_settings)),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
+/// Memulihkan visibilitas & membuka panel Notch ketika pengguna mengklik shortcut aplikasi saat sudah berjalan.
+/// Mengembalikan `true` jika `settings.json` berubah (mis. keluar dari `hidden_to_line`).
+fn apply_relaunch_activation(state: &mut ShellState) -> bool {
+    let mut settings_dirty = false;
+    if state.settings.hidden_to_line {
+        state.settings.hidden_to_line = false;
+        settings_dirty = true;
+    }
+    state.wake_from_idle_bloom();
+    state.drag.reset_home();
+    state.set_expanded(true);
+    settings_dirty
+}
 
 const SETTINGS_STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
@@ -280,11 +321,13 @@ struct AppRuntime {
     living_timer_ms: u32,
     anim_timer_active: bool,
     bloom_wake_grace_ticks: u8,
+    relaunch_open_grace_ticks: u8,
     outside_hover_ticks: u8,
     last_caps_lock: bool,
     last_input_tick_dw: u32,
     wallpaper_rotate_secs: u32,
     msg_taskbar_created: u32,
+    msg_activate_existing: u32,
     last_tick: Instant,
     last_living_tick: Instant,
     last_trim_at: Instant,
@@ -774,6 +817,12 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
     let tray = TrayIcon::add(main_hwnd);
     let hotkeys = HotkeyGuard::register_defaults(main_hwnd);
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let msg_activate_existing = unsafe { RegisterWindowMessageW(ACTIVATE_EXISTING_MSG_NAME) };
+    if msg_activate_existing != 0 {
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(main_hwnd, msg_activate_existing, MSGFLT_ALLOW, None);
+        }
+    }
     let initial_caps = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
 
     let runtime = AppRuntime {
@@ -818,11 +867,13 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
         living_timer_ms: 0,
         anim_timer_active: false,
         bloom_wake_grace_ticks: 0,
+        relaunch_open_grace_ticks: 0,
         outside_hover_ticks: 0,
         last_caps_lock: initial_caps,
         last_input_tick_dw: query_user_input_idle().1,
         wallpaper_rotate_secs: 0,
         msg_taskbar_created,
+        msg_activate_existing,
         last_tick: Instant::now(),
         last_living_tick: Instant::now(),
         last_trim_at: Instant::now(),
@@ -900,13 +951,37 @@ pub fn run_app(open_settings_on_start: bool) -> Result<()> {
         }
     }
 
+    // Pastikan banner notifikasi Windows selalu pulih secara sinkron sebelum proses benar-benar berakhir
+    let _ = restore_default_banners_now();
     APP.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    let _ = restore_default_banners_now();
     Ok(())
 }
 
 impl AppRuntime {
+    fn activate_from_relaunch(&mut self, open_settings: bool) {
+        if apply_relaunch_activation(&mut self.state) {
+            let _ = self.state.settings.save_atomic(&self.config_path);
+        }
+        let _ = self.state.tick(10);
+        self.outside_hover_ticks = 0;
+        self.relaunch_open_grace_ticks = 42; // ~5 detik jeda agar kursor sempat berpindah dari Desktop/Tray ke panel Notch
+        self.last_win_pos_px = None;
+        unsafe {
+            let _ = ShowWindow(self.main_hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.sync_window_position();
+        self.sensors.set_expanded(self.state.expanded);
+        self.sync_expanded_watchers();
+        self.wake_animation();
+        self.render_main();
+        if open_settings {
+            self.open_settings_window();
+        }
+    }
+
     fn scale(&self) -> f32 {
         self.dpi / 96.0
     }
@@ -1745,6 +1820,7 @@ impl AppRuntime {
     fn dispatch_action(&mut self, action: UiAction) {
         match action {
             UiAction::QuitApp => {
+                let _ = restore_default_banners_now();
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -3424,16 +3500,28 @@ unsafe extern "system" fn main_wnd_proc(
                                 || app.dragging_shelf_out
                             {
                                 app.outside_hover_ticks = 0;
+                                app.relaunch_open_grace_ticks = 0;
                                 return;
                             }
                             if app.cursor_in_main_hit_area() {
                                 app.outside_hover_ticks = 0;
+                                app.relaunch_open_grace_ticks = 0;
                                 return;
+                            }
+                            if app.relaunch_open_grace_ticks > 0 {
+                                app.relaunch_open_grace_ticks =
+                                    app.relaunch_open_grace_ticks.saturating_sub(1);
+                                // 360 ms awal abaikan sisa tombol klik dari ikon Desktop/Tray yang baru dibuka
+                                if app.relaunch_open_grace_ticks >= 39 {
+                                    app.outside_hover_ticks = 0;
+                                    return;
+                                }
                             }
                             // 1. Klik di luar panel -> tutup seketika (kecuali jika sedang seret file ke Notch!)
                             if (lbtn_down || rbtn_down) && !app.state.drop_tray_armed {
                                 if !app.cursor_in_secondary_window() {
                                     app.outside_hover_ticks = 0;
+                                    app.relaunch_open_grace_ticks = 0;
                                     app.state.on_outside_click();
                                     let _ = app.state.tick(10);
                                     app.sync_window_position();
@@ -3444,8 +3532,8 @@ unsafe extern "system" fn main_wnd_proc(
                                 }
                                 return;
                             }
-                            // 2. Kursor sudah menjauh dari panel tanpa klik (tidak menahan tombol) -> otomatis tutup ~480 ms!
-                            if !lbtn_down && !rbtn_down {
+                            // 2. Kursor sudah menjauh dari panel tanpa klik -> otomatis tutup ~480 ms (kecuali masih dalam jeda buka dari Desktop/Tray)
+                            if !lbtn_down && !rbtn_down && app.relaunch_open_grace_ticks == 0 {
                                 app.outside_hover_ticks = app.outside_hover_ticks.saturating_add(1);
                                 if app.outside_hover_ticks >= 4 {
                                     app.outside_hover_ticks = 0;
@@ -3521,7 +3609,20 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_TRAY => {
-            if (lparam.0 as u32) == WM_RBUTTONUP {
+            let ev = lparam.0 as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                with_app(|app| {
+                    if app.state.settings.hidden_to_line || app.state.idle_bloom_active || !app.state.expanded {
+                        app.activate_from_relaunch(false);
+                    } else {
+                        app.state.set_expanded(false);
+                        app.sensors.set_expanded(false);
+                        app.sync_expanded_watchers();
+                        app.wake_animation();
+                        app.render_main();
+                    }
+                });
+            } else if ev == WM_RBUTTONUP {
                 let choice = with_app(|app| {
                     TrayIcon::show_context_menu(
                         hwnd,
@@ -3533,16 +3634,22 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(cmd) = choice {
                     with_app(|app| match cmd {
                         TRAY_CMD_TOGGLE => {
-                            let next = !app.state.expanded;
-                            app.state.set_expanded(next);
-                            app.sensors.set_expanded(app.state.expanded);
-                            app.sync_expanded_watchers();
-                            app.wake_animation();
-                            app.render_main();
+                            if !app.state.expanded || app.state.settings.hidden_to_line {
+                                app.activate_from_relaunch(false);
+                            } else {
+                                app.state.set_expanded(false);
+                                app.sensors.set_expanded(false);
+                                app.sync_expanded_watchers();
+                                app.wake_animation();
+                                app.render_main();
+                            }
                         }
                         TRAY_CMD_HIDE_LINE => app.dispatch_action(UiAction::ToggleHideToLine),
                         TRAY_CMD_SETTINGS => app.open_settings_window(),
-                        TRAY_CMD_QUIT => PostQuitMessage(0),
+                        TRAY_CMD_QUIT => {
+                            let _ = restore_default_banners_now();
+                            PostQuitMessage(0);
+                        }
                         _ => {}
                     });
                 }
@@ -3651,25 +3758,47 @@ unsafe extern "system" fn main_wnd_proc(
             with_app(|app| app.render_main());
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
+        WM_QUERYENDSESSION => {
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                let _ = restore_default_banners_now();
+                with_app(|app| {
+                    app.sensors.send(SensorCommand::SetHideWindowsBanners(false));
+                    app.sensors.send(SensorCommand::SetTaskbarHidden(false));
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_CLOSE => {
+            let _ = restore_default_banners_now();
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
         WM_DESTROY => {
+            let _ = restore_default_banners_now();
             let _ = RevokeDragDrop(hwnd);
             PostQuitMessage(0);
             return LRESULT(0);
         }
         other => {
-            let is_tb = with_app(|app| {
+            let handled_custom = with_app(|app| {
+                if other != 0 && other == app.msg_activate_existing {
+                    app.activate_from_relaunch(wparam.0 != 0);
+                    return true;
+                }
                 if other != 0 && other == app.msg_taskbar_created {
                     app._tray = TrayIcon::add(hwnd);
                     if app.state.settings.dock_enabled && app.state.settings.dock_hide_taskbar {
                         app.sensors.send(SensorCommand::SetTaskbarHidden(true));
                     }
-                    true
-                } else {
-                    false
+                    return true;
                 }
+                false
             })
             .unwrap_or(false);
-            if is_tb {
+            if handled_custom {
                 return LRESULT(0);
             }
         }
@@ -4794,6 +4923,21 @@ mod tests {
         assert!(extracted
             .iter()
             .any(|p| p.file_name() == f2.file_name()));
+    }
+
+    #[test]
+    fn relaunch_activation_unhides_wakes_bloom_and_expands_notch() {
+        let mut st = ShellState::new(Settings {
+            hidden_to_line: true,
+            ..Settings::default()
+        });
+        st.idle_bloom_active = true;
+        st.expanded = false;
+        let dirty = apply_relaunch_activation(&mut st);
+        assert!(dirty, "hidden_to_line=true harus dipulihkan menjadi false");
+        assert!(!st.settings.hidden_to_line);
+        assert!(!st.idle_bloom_active);
+        assert!(st.expanded, "Relaunch shortcut harus langsung memekarkan panel Notch");
     }
 
     #[test]
